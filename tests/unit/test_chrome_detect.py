@@ -9,7 +9,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from computer.chrome_detect import ChromeInfo, extension_status
+import pytest
+
+from computer.chrome_detect import (
+    ChromeInfo,
+    extension_status,
+    list_profiles,
+    resolve_profile,
+)
 from config.defaults import CHROME_EXTENSION_ID
 
 
@@ -109,3 +116,99 @@ def test_extension_status_explains_missing_install(tmp_path):
     assert usable is False
     assert "missing" in detail.lower()
     assert CHROME_EXTENSION_ID in detail
+
+
+# ---------------------------------------------------------------------------
+# Profile discovery and selection
+# ---------------------------------------------------------------------------
+
+
+def _make_profile(tmp_path: Path, directory: str, *, extension: bool = False) -> Path:
+    profile = tmp_path / directory
+    profile.mkdir(parents=True, exist_ok=True)
+    _write_preferences(profile, {})
+    if extension:
+        (profile / "Extensions" / CHROME_EXTENSION_ID / "1.0_0").mkdir(parents=True)
+    return profile
+
+
+def _write_local_state(tmp_path: Path, names: dict[str, str]) -> None:
+    cache = {directory: {"name": name} for directory, name in names.items()}
+    (tmp_path / "Local State").write_text(
+        json.dumps({"profile": {"info_cache": cache}}), encoding="utf-8"
+    )
+
+
+def _multi_info(tmp_path: Path, profiles: list[str]) -> ChromeInfo:
+    return ChromeInfo(ok=True, detail="test Chrome", user_data_dir=tmp_path, profiles=profiles)
+
+
+def test_list_profiles_uses_chrome_display_names(tmp_path):
+    _make_profile(tmp_path, "Default")
+    _make_profile(tmp_path, "Profile 3", extension=True)
+    _write_local_state(tmp_path, {"Default": "Person 1", "Profile 3": "iitj.ac.in"})
+
+    profiles = list_profiles(_multi_info(tmp_path, ["Default", "Profile 3"]))
+
+    assert [entry.directory for entry in profiles] == ["Default", "Profile 3"]
+    assert [entry.name for entry in profiles] == ["Person 1", "iitj.ac.in"]
+    # Default has the extension recorded nowhere; Profile 3 has its directory.
+    assert [entry.extension_state for entry in profiles] == ["missing", "enabled"]
+    assert profiles[1].label == "iitj.ac.in"
+    assert "Profile 3 — iitj.ac.in" in profiles[1].describe()
+
+
+def test_resolve_profile_accepts_directory_display_name_and_fragment(tmp_path):
+    _make_profile(tmp_path, "Default")
+    _make_profile(tmp_path, "Profile 3")
+    _write_local_state(tmp_path, {"Default": "Person 1", "Profile 3": "iitj.ac.in"})
+    info = _multi_info(tmp_path, ["Default", "Profile 3"])
+
+    assert resolve_profile(info, "Profile 3") == "Profile 3"
+    assert resolve_profile(info, "iitj.ac.in") == "Profile 3"
+    assert resolve_profile(info, "IITJ") == "Profile 3"
+    assert resolve_profile(info, "default") == "Default"
+    assert resolve_profile(info, "person 1") == "Default"
+
+
+def test_resolve_profile_without_local_state_uses_directories(tmp_path):
+    _make_profile(tmp_path, "Default")
+    _make_profile(tmp_path, "Profile 2")
+
+    assert resolve_profile(_multi_info(tmp_path, ["Default", "Profile 2"]), "Profile 2") == (
+        "Profile 2"
+    )
+
+
+def test_resolve_profile_rejects_an_ambiguous_fragment(tmp_path):
+    _make_profile(tmp_path, "Profile 1")
+    _make_profile(tmp_path, "Profile 2")
+    _write_local_state(tmp_path, {"Profile 1": "Work laptop", "Profile 2": "Work desktop"})
+
+    with pytest.raises(LookupError) as excinfo:
+        resolve_profile(_multi_info(tmp_path, ["Profile 1", "Profile 2"]), "work")
+
+    message = str(excinfo.value)
+    assert "ambiguous" in message
+    assert "Work laptop" in message and "Work desktop" in message
+
+
+def test_resolve_profile_unknown_name_lists_available_profiles(tmp_path):
+    _make_profile(tmp_path, "Default")
+    _make_profile(tmp_path, "Profile 3")
+    _write_local_state(tmp_path, {"Default": "Person 1", "Profile 3": "iitj.ac.in"})
+
+    with pytest.raises(LookupError) as excinfo:
+        resolve_profile(_multi_info(tmp_path, ["Default", "Profile 3"]), "college")
+
+    message = str(excinfo.value)
+    assert "no Chrome profile matched 'college'" in message
+    assert "iitj.ac.in" in message
+    assert "Profile 3" in message
+
+
+def test_resolve_profile_without_any_profiles_explains_itself(tmp_path):
+    with pytest.raises(LookupError) as excinfo:
+        resolve_profile(_multi_info(tmp_path, []), "Default")
+
+    assert "no Chrome profiles" in str(excinfo.value)

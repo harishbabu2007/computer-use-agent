@@ -164,6 +164,17 @@ class BrowserOpenArgs(_Args):
         return self
 
 
+class BrowserConnectProfileArgs(_Args):
+    profile: str = Field(
+        min_length=1,
+        max_length=120,
+        description=(
+            "Chrome profile to use: its directory (for example 'Profile 3') or the "
+            "display name Chrome shows (for example 'iitj.ac.in' or 'work')."
+        ),
+    )
+
+
 class BrowserSnapshotArgs(_Args):
     max_chars: int = Field(default=20_000, ge=1_000, le=40_000)
 
@@ -426,9 +437,49 @@ def _page_payload(page: BrowserPageInfo, *, include_aria: bool = True) -> dict[s
         "tab_index": page.tab_index,
         "truncated": page.truncated,
         "element_count": page.element_count,
+        "profile": page.profile,
+        "profile_name": page.profile_name,
     }
     if include_aria:
         payload["aria"] = page.aria
+    return payload
+
+
+async def _browser_list_profiles(_: _Args, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    lister = getattr(browser, "profiles", None)
+    entries = list(lister()) if callable(lister) else []
+    active = getattr(browser, "active_profile", "")
+    return {
+        "active": active,
+        "count": len(entries),
+        "profiles": [
+            {
+                "directory": entry.directory,
+                "name": entry.name,
+                "label": entry.label,
+                "extension_state": entry.extension_state,
+                "active": entry.directory == active,
+            }
+            for entry in entries
+        ],
+    }
+
+
+async def _browser_connect_profile(
+    args: BrowserConnectProfileArgs, ctx: ToolContext
+) -> dict[str, Any]:
+    browser = _browser(ctx)
+    connect = getattr(browser, "use_profile", None)
+    if not callable(connect):
+        raise ToolError(
+            ToolErrorKind.UNAVAILABLE,
+            "this Chrome connection cannot switch profiles (only extension mode can)",
+        )
+    directory: str = await connect(args.profile)
+    page: BrowserPageInfo = await browser.snapshot(max_chars=20_000)
+    payload = _page_payload(page)
+    payload["switched_to"] = directory
     return payload
 
 
@@ -646,6 +697,31 @@ def desktop_tools() -> list[Tool]:
 
 def browser_tools(*, allow_js: bool = False) -> list[Tool]:
     tools = [
+        Tool(
+            name="browser_list_profiles",
+            description=(
+                "List the Chrome profiles on this machine with their display names and "
+                "Playwright Extension state. Use this when the task names a profile "
+                "(for example 'college' or 'work') instead of assuming 'Default'."
+            ),
+            args_model=_Args,
+            handler=_browser_list_profiles,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+            tags=frozenset({"perception"}),
+        ),
+        Tool(
+            name="browser_connect_profile",
+            description=(
+                "Reconnect Chrome using another profile, by directory ('Profile 3') or "
+                "display name ('iitj.ac.in'). The user's real tabs and logins in that "
+                "profile become available. Call browser_list_profiles first if unsure."
+            ),
+            args_model=BrowserConnectProfileArgs,
+            handler=_browser_connect_profile,
+            risk=RiskLevel.CAUTION,
+            requires="browser",
+        ),
         Tool(
             name="browser_open",
             description="Open a URL in the connected Chrome (current tab, or a new tab).",

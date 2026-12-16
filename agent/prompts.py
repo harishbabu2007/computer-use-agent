@@ -38,6 +38,10 @@ Operating rules:
    success=false and explain why.
 10. If the user is only asking a question and no computer interaction is
     needed, answer directly in plain text without calling tools.
+11. Chrome may hold several profiles (personal, college, work). When the task
+    names a profile, call browser_list_profiles and then browser_connect_profile
+    before opening any page; never assume the configured profile is the right
+    one. The browser observation always shows which profile is connected.
 
 Environment:
 - OS: Windows 11, local interactive session (no administrator privileges)

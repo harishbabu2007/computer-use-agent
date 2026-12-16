@@ -80,10 +80,19 @@ def _build_desktop(settings: Settings) -> Any:
     return DesktopController(settings)
 
 
-def _build_browser(settings: Settings) -> Any:
+def _build_browser(settings: Settings, desktop: Any) -> Any:
     from computer.browser.controller import BrowserController
 
-    return BrowserController(settings)
+    async def place_windows(_mode: Any) -> None:
+        """Bring the real Chrome window onto the desktop the user is looking at."""
+        mover = getattr(desktop, "bring_windows_to_current_desktop", None)
+        if mover is None:
+            return
+        moved = await mover()
+        if moved:
+            log.info("moved %d Chrome window(s) to the active virtual desktop", moved)
+
+    return BrowserController(settings, on_connected=place_windows)
 
 
 def _build_summarizer(
@@ -119,7 +128,7 @@ def build_runtime(settings: Settings) -> Runtime:
         summarizer = _build_summarizer(settings, messages, sessions, router)
         registry = build_default_registry(settings)
         desktop = _build_desktop(settings)
-        browser = _build_browser(settings)
+        browser = _build_browser(settings, desktop)
         orchestrator = AgentOrchestrator(
             settings,
             router=router,

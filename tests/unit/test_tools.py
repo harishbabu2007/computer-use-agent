@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from computer.chrome_detect import ChromeProfile
 from computer.types import (
     ActionOutcome,
     BackendError,
@@ -51,6 +52,30 @@ class FakeBrowser:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.active_profile = "Default"
+        self.active_profile_name = "Person 1"
+
+    def profiles(self) -> list[Any]:
+        return [
+            ChromeProfile("Default", "Person 1", "enabled"),
+            ChromeProfile("Profile 3", "iitj.ac.in", "enabled"),
+        ]
+
+    async def use_profile(self, profile: str) -> str:
+        self.calls.append(f"use_profile:{profile}")
+        if profile in {"Profile 3", "iitj.ac.in"}:
+            self.active_profile = "Profile 3"
+            self.active_profile_name = "iitj.ac.in"
+        return self.active_profile
+
+    async def snapshot(self, *, max_chars: int = 20_000) -> BrowserPageInfo:
+        self.calls.append("snapshot")
+        return BrowserPageInfo(
+            url="https://classroom.google.com/",
+            title="Classroom",
+            profile=self.active_profile,
+            profile_name=self.active_profile_name,
+        )
 
     async def open(self, url: str, *, new_tab: bool = False) -> BrowserPageInfo:
         self.calls.append("open")
@@ -132,6 +157,48 @@ def test_catalogue_contains_core_tools_and_sanitised_schemas(tmp_path):
 def test_js_tool_only_registered_when_allowed(tmp_path):
     settings = make_settings(tmp_path, browser_allow_js_eval=True)
     assert "browser_eval_js" in build_default_registry(settings)
+
+
+def test_profile_tools_are_registered(tmp_path):
+    names = set(build_default_registry(make_settings(tmp_path)).names())
+    assert {"browser_list_profiles", "browser_connect_profile"} <= names
+
+
+async def test_browser_list_profiles_reports_the_active_profile(tmp_path):
+    settings = make_settings(tmp_path)
+    browser = FakeBrowser()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="browser_list_profiles",
+        arguments={},
+        ctx=ctx(settings, browser=browser),
+    )
+
+    assert result.ok
+    assert result.data["active"] == "Default"
+    assert [entry["directory"] for entry in result.data["profiles"]] == ["Default", "Profile 3"]
+    assert result.data["profiles"][1]["label"] == "iitj.ac.in"
+    assert result.data["profiles"][0]["active"] is True
+    assert result.data["profiles"][1]["active"] is False
+
+
+async def test_browser_connect_profile_switches_and_returns_a_snapshot(tmp_path):
+    settings = make_settings(tmp_path)
+    browser = FakeBrowser()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="browser_connect_profile",
+        arguments={"profile": "iitj.ac.in"},
+        ctx=ctx(settings, browser=browser, confirm=approve()),
+    )
+
+    assert result.ok
+    assert result.data["switched_to"] == "Profile 3"
+    assert result.data["profile"] == "Profile 3"
+    assert result.data["profile_name"] == "iitj.ac.in"
+    assert "use_profile:iitj.ac.in" in browser.calls
 
 
 def test_registry_rejects_duplicate_registration():

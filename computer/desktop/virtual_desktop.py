@@ -71,4 +71,48 @@ def switch(index: int | None = None, direction: str | None = None) -> VirtualDes
     return VirtualDesktopInfo(count=len(_desktops()), current=max(0, current), names=_names())
 
 
-__all__ = ["list_desktops", "switch"]
+def _window_process(hwnd: int) -> str | None:
+    try:
+        import psutil
+        import win32process
+
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        return psutil.Process(pid).name()
+    except Exception:
+        return None
+
+
+def bring_windows_to_current_desktop(*, processes: tuple[str, ...] = ("chrome.exe",)) -> int:
+    """Move windows owned by ``processes`` onto the active virtual desktop.
+
+    Returns how many windows were moved. Used after connecting to Chrome so the
+    browser the agent drives is on the desktop the user is actually looking at.
+    """
+    from pyvda import VirtualDesktop, get_apps_by_z_order
+
+    try:
+        current = VirtualDesktop.current()
+    except Exception as exc:
+        raise BackendError(
+            BackendErrorKind.UNAVAILABLE, f"virtual desktop API unavailable: {exc}"
+        ) from exc
+
+    wanted = {name.casefold() for name in processes}
+    moved = 0
+    for view in get_apps_by_z_order(switcher_windows=True, current_desktop=False):
+        try:
+            if view.is_on_current_desktop():
+                continue
+            name = _window_process(view.hwnd)
+            if name is None or name.casefold() not in wanted:
+                continue
+            view.move(current)
+            moved += 1
+        except Exception:
+            log.debug("could not move a window to the current desktop", exc_info=True)
+    if moved:
+        log.info("moved %d window(s) to the current virtual desktop", moved)
+    return moved
+
+
+__all__ = ["bring_windows_to_current_desktop", "list_desktops", "switch"]

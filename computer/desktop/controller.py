@@ -116,6 +116,13 @@ class DesktopController(DesktopBackend):
     ) -> VirtualDesktopInfo:
         return await self._worker.run(virtual_desktop.switch, index, direction)
 
+    async def bring_windows_to_current_desktop(
+        self, *, processes: tuple[str, ...] = ("chrome.exe",)
+    ) -> int:
+        return await self._worker.run(
+            virtual_desktop.bring_windows_to_current_desktop, processes=processes
+        )
+
     async def aclose(self) -> None:
         self._worker.shutdown()
 

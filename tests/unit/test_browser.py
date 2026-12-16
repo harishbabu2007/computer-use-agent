@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -239,15 +240,22 @@ def make_jpeg() -> bytes:
 class FakeChromeInfo(ChromeInfo):
     """ChromeInfo with a scriptable extension probe (no real file system)."""
 
-    def __init__(self, extension_state: str = "enabled", **kwargs: Any) -> None:
+    def __init__(
+        self,
+        extension_state: str = "enabled",
+        *,
+        states: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.fake_extension_state = extension_state
+        self.fake_states = dict(states or {})
 
     def extension_state(self, profile: str = "Default") -> str:
-        return self.fake_extension_state
+        return self.fake_states.get(profile, self.fake_extension_state)
 
     def extension_installed(self, profile: str = "Default") -> bool:
-        return self.fake_extension_state != "missing"
+        return self.extension_state(profile) != "missing"
 
 
 def chrome_info(*, ok: bool = True, extension_state: str = "enabled") -> FakeChromeInfo:
@@ -731,6 +739,170 @@ async def test_use_after_close_is_rejected(tmp_path):
     with pytest.raises(BackendError) as excinfo:
         await controller.snapshot()
     assert excinfo.value.kind is BackendErrorKind.INVALID_STATE
+
+
+# ---------------------------------------------------------------------------
+# Profile selection
+# ---------------------------------------------------------------------------
+
+
+def profile_info(tmp_path: Path) -> FakeChromeInfo:
+    data = tmp_path / "chrome-data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "Local State").write_text(
+        json.dumps(
+            {
+                "profile": {
+                    "info_cache": {
+                        "Default": {"name": "Person 1"},
+                        "Profile 3": {"name": "iitj.ac.in"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return FakeChromeInfo(
+        ok=True,
+        detail="fake Chrome",
+        executable=Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
+        user_data_dir=data,
+        profiles=["Default", "Profile 3"],
+        running=True,
+        states={"Default": "enabled", "Profile 3": "enabled"},
+    )
+
+
+async def test_use_profile_reconnects_to_a_display_name(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    controller, playwright = build(tmp_path, chromium, info=profile_info(tmp_path))
+
+    await controller.start()
+    assert controller.active_profile == "Default"
+    assert controller.active_profile_name == "Person 1"
+
+    directory = await controller.use_profile("iitj.ac.in")
+
+    assert directory == "Profile 3"
+    assert controller.active_profile == "Profile 3"
+    assert controller.active_profile_name == "iitj.ac.in"
+    assert playwright.stopped is True
+    endpoints = [call["endpoint"] for call in chromium.connect_calls]
+    assert len(endpoints) == 2
+    assert "Default" in endpoints[0]
+    assert "Profile%203" in endpoints[1]
+
+
+async def test_configured_profile_accepts_chromes_display_name(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    controller, _ = build(
+        tmp_path,
+        chromium,
+        info=profile_info(tmp_path),
+        chrome_profile_dir="iitj.ac.in",
+    )
+
+    await controller.start()
+
+    assert controller.active_profile == "Profile 3"
+    assert "Profile%203" in chromium.connect_calls[0]["endpoint"]
+
+
+async def test_use_profile_is_a_no_op_for_the_active_profile(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    controller, playwright = build(tmp_path, chromium, info=profile_info(tmp_path))
+
+    await controller.start()
+    assert await controller.use_profile("Default") == "Default"
+
+    assert len(chromium.connect_calls) == 1
+    assert playwright.stopped is False
+
+
+async def test_use_profile_unknown_name_lists_available_profiles(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    controller, _ = build(tmp_path, chromium, info=profile_info(tmp_path))
+
+    with pytest.raises(BackendError) as excinfo:
+        await controller.use_profile("college")
+
+    assert excinfo.value.kind is BackendErrorKind.NOT_FOUND
+    assert "iitj.ac.in" in str(excinfo.value)
+    assert chromium.connect_calls == []
+
+
+async def test_selected_profile_without_the_extension_names_that_profile(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    info = profile_info(tmp_path)
+    info.fake_states = {"Default": "missing", "Profile 3": "missing"}
+    controller, _ = build(tmp_path, chromium, info=info)
+
+    with pytest.raises(BackendError) as excinfo:
+        await controller.use_profile("Profile 3")
+
+    message = str(excinfo.value)
+    assert "Profile 3" in message
+    assert "not installed" in message
+    assert "Default, Profile 3" in message
+    # Profile selection never silently falls back to CDP or an isolated launch.
+    assert chromium.connect_calls == []
+
+
+async def test_snapshot_reports_the_connected_profile(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    controller, _ = build(tmp_path, chromium, info=profile_info(tmp_path))
+
+    await controller.start()
+    page = await controller.snapshot()
+
+    assert page.profile == "Default"
+    assert page.profile_name == "Person 1"
+
+
+def build_with_hook(tmp_path: Path, chromium: FakeChromium, hook):
+    settings = make_settings(tmp_path)
+    playwright = FakePlaywright(chromium)
+    controller = BrowserController(
+        settings,
+        playwright_factory=factory_for(playwright),
+        chrome_probe=lambda **_: chrome_info(),
+        on_connected=hook,
+    )
+    return controller
+
+
+async def test_connected_hook_runs_after_connecting(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    seen: list[ChromeMode] = []
+
+    async def hook(mode: ChromeMode) -> None:
+        seen.append(mode)
+
+    controller = build_with_hook(tmp_path, chromium, hook)
+    await controller.start()
+
+    assert seen == [ChromeMode.EXTENSION]
+
+
+async def test_connected_hook_failure_does_not_break_the_connection(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+
+    async def hook(mode: ChromeMode) -> None:
+        raise RuntimeError("virtual desktop API exploded")
+
+    controller = build_with_hook(tmp_path, chromium, hook)
+    await controller.start()
+
+    assert controller.ready is True
+    assert controller.mode is ChromeMode.EXTENSION
 
 
 def test_tab_model_defaults():

@@ -27,7 +27,13 @@ from urllib.parse import quote, urlencode
 from computer.base import BrowserBackend
 from computer.browser.capture import capture_from_jpeg
 from computer.browser.locators import locator_for
-from computer.chrome_detect import ChromeInfo, detect_chrome
+from computer.chrome_detect import (
+    ChromeInfo,
+    ChromeProfile,
+    detect_chrome,
+    list_profiles,
+    resolve_profile,
+)
 from computer.types import (
     ActionOutcome,
     BackendError,
@@ -49,6 +55,7 @@ log = logging.getLogger("agent.browser.controller")
 
 PlaywrightFactory = Callable[[], Awaitable[Any]]
 ChromeProbe = Callable[..., ChromeInfo]
+ConnectedHook = Callable[[ChromeMode], Awaitable[None]]
 
 _CLIENT_NAME = "personal-agent"
 _TAB_GROUP_TITLE = "personal-agent"
@@ -124,6 +131,7 @@ class BrowserController(BrowserBackend):
         *,
         playwright_factory: PlaywrightFactory | None = None,
         chrome_probe: ChromeProbe | None = None,
+        on_connected: ConnectedHook | None = None,
     ) -> None:
         self.settings = settings
         self.ready = False
@@ -131,10 +139,14 @@ class BrowserController(BrowserBackend):
         self.connection_detail = "not connected"
         self._factory = playwright_factory or _default_playwright_factory
         self._chrome_probe = chrome_probe or detect_chrome
+        self._on_connected = on_connected
         self._playwright: Any = None
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._profile_override: str | None = None
+        self._connected_profile: str | None = None
+        self._connected_profile_name: str = ""
         self._start_lock = asyncio.Lock()
         self._closed = False
 
@@ -151,7 +163,10 @@ class BrowserController(BrowserBackend):
             if self._playwright is None:
                 self._playwright = await self._factory()
             failures: list[str] = []
-            for mode in self._modes():
+            # An explicit profile selection only makes sense through the
+            # extension: CDP spans profiles and launch uses an isolated one.
+            modes = [ChromeMode.EXTENSION] if self._profile_override else self._modes()
+            for mode in modes:
                 try:
                     await self._connect(mode)
                 except BackendError as exc:
@@ -172,6 +187,7 @@ class BrowserController(BrowserBackend):
                 else:
                     self.connection_detail = mode.value
                 log.info("connected to Chrome via %s", self.connection_detail)
+                await self._after_connect(mode)
                 return
 
             await self._stop_playwright()
@@ -204,6 +220,54 @@ class BrowserController(BrowserBackend):
 
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
+
+    # --- profiles ---------------------------------------------------------
+    def profiles(self) -> list[ChromeProfile]:
+        """Discovered Chrome profiles: directory, display name, extension state."""
+        try:
+            return list_profiles(self._chrome_info())
+        except Exception:
+            log.debug("could not list Chrome profiles", exc_info=True)
+            return []
+
+    @property
+    def active_profile(self) -> str:
+        """Directory name of the profile in use (or about to be used)."""
+        if self._connected_profile is not None:
+            return self._connected_profile
+        return self._configured_profile()
+
+    @property
+    def active_profile_name(self) -> str:
+        """Chrome's own display name for the active profile, when known."""
+        return self._connected_profile_name or ""
+
+    async def use_profile(self, profile: str) -> str:
+        """Reconnect Chrome against a different profile (directory or name).
+
+        Returns the profile directory that is now in use. Safe to call before
+        the first connection: it only changes what ``start`` will connect to.
+        """
+        info = self._chrome_info()
+        if not info.ok:
+            raise _to_backend(
+                BackendErrorKind.UNAVAILABLE,
+                "real Google Chrome is required but was not found: " + info.detail,
+            )
+        try:
+            directory = resolve_profile(info, profile)
+        except LookupError as exc:
+            raise _to_backend(BackendErrorKind.NOT_FOUND, str(exc)) from exc
+        if self.ready and directory == self.active_profile:
+            return directory
+        names = {entry.directory: entry.name for entry in list_profiles(info)}
+        await self._reset_connection()
+        self._profile_override = directory
+        self._connected_profile = directory
+        self._connected_profile_name = names.get(directory, "")
+        log.info("switching Chrome to profile '%s'", directory)
+        await self.start()
+        return directory
 
     # --- tabs -------------------------------------------------------------
     @_mapped_method
@@ -435,8 +499,11 @@ class BrowserController(BrowserBackend):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _extension_endpoint(self, info: ChromeInfo) -> str:
-        profile = (self.settings.chrome_profile_dir or "Default").strip() or "Default"
+    def _configured_profile(self) -> str:
+        configured = self._profile_override or self.settings.chrome_profile_dir
+        return (configured or "Default").strip() or "Default"
+
+    def _extension_endpoint(self, info: ChromeInfo, profile: str) -> str:
         endpoint = f"extension://chrome/{quote(profile, safe='')}"
         params: dict[str, str] = {}
         user_data_dir = info.user_data_dir or self.settings.chrome_user_data_dir
@@ -463,17 +530,18 @@ class BrowserController(BrowserBackend):
         return "unknown"
 
     @staticmethod
-    def _extension_problem(state: str, profile: str) -> str:
+    def _extension_problem(state: str, profile: str, *, available: list[str] | None = None) -> str:
         if state == "disabled":
             return (
                 f"the Playwright Extension is installed but disabled in Chrome profile "
                 f"'{profile}'. Open chrome://extensions in that profile, enable it, then retry."
             )
+        discovered = f" Chrome profiles found: {', '.join(available)}." if available else ""
         return (
             f"the Playwright Extension ({CHROME_EXTENSION_ID}) is not installed in Chrome "
             f"profile '{profile}', so Chrome blocks the connect page. Install it from the Chrome "
-            f"Web Store while that profile is active, then retry. 'computer-use-agent doctor' "
-            f"lists profiles and extension status."
+            f"Web Store while that profile is active, then retry.{discovered} "
+            f"'computer-use-agent doctor' lists profiles and extension status."
         )
 
     def _extension_headers(self) -> dict[str, str]:
@@ -497,17 +565,26 @@ class BrowserController(BrowserBackend):
                 BackendErrorKind.UNAVAILABLE,
                 "real Google Chrome is required but was not found: " + info.detail,
             )
-        profile = (self.settings.chrome_profile_dir or "Default").strip() or "Default"
+        wanted = self._configured_profile()
+        try:
+            profile = resolve_profile(info, wanted)
+        except LookupError:
+            # Probes without a real user-data dir cannot resolve display names;
+            # keep the configured directory and let the extension check explain.
+            profile = wanted
+        names = {entry.directory: entry.name for entry in list_profiles(info)}
         state = self._extension_state(info, profile)
         if state in {"missing", "disabled"}:
             raise _to_backend(
                 BackendErrorKind.UNAVAILABLE,
-                self._extension_problem(state, profile),
+                self._extension_problem(state, profile, available=info.profiles),
                 detail={"profile": profile, "extension_state": state},
             )
         if state != "enabled":  # pragma: no cover - probes without the new API
             log.warning("could not verify the Playwright Extension in profile '%s'", profile)
-        endpoint = self._extension_endpoint(info)
+        self._connected_profile = profile
+        self._connected_profile_name = names.get(profile, "")
+        endpoint = self._extension_endpoint(info, profile)
         log.info("connecting to Chrome profile '%s' via the Playwright Extension", profile)
         browser = await self._playwright.chromium.connect_over_cdp(
             endpoint,
@@ -521,6 +598,8 @@ class BrowserController(BrowserBackend):
 
     async def _connect_cdp(self) -> None:
         log.info("connecting to Chrome at %s", self.settings.chrome_cdp_url)
+        self._connected_profile = "cdp (all profiles)"
+        self._connected_profile_name = ""
         browser = await self._playwright.chromium.connect_over_cdp(
             self.settings.chrome_cdp_url,
             artifacts_dir=str(self._artifacts_dir()),
@@ -554,6 +633,8 @@ class BrowserController(BrowserBackend):
         self._browser = None
         self._context = context
         self._page = None
+        self._connected_profile = "automation"
+        self._connected_profile_name = str(profile_dir)
 
     def _attach_browser(self, browser: Any) -> None:
         contexts = list(getattr(browser, "contexts", []) or [])
@@ -675,6 +756,8 @@ class BrowserController(BrowserBackend):
             aria=aria[:max_chars] + ("\n… (truncated)" if truncated else ""),
             truncated=truncated,
             element_count=element_count,
+            profile=self.active_profile,
+            profile_name=self.active_profile_name,
         )
 
     def _index_of(self, page: Any) -> int | None:
@@ -687,6 +770,27 @@ class BrowserController(BrowserBackend):
     async def _settle(self) -> None:
         if BROWSER_SETTLE_MS > 0:
             await asyncio.sleep(BROWSER_SETTLE_MS / 1000)
+
+    async def _after_connect(self, mode: ChromeMode) -> None:
+        """Optional housekeeping after a successful connection (e.g. window placement)."""
+        if self._on_connected is None:
+            return
+        try:
+            await self._on_connected(mode)
+        except Exception:
+            log.warning("post-connect window placement failed", exc_info=True)
+
+    async def _reset_connection(self) -> None:
+        """Drop the Playwright connection so the next start connects afresh."""
+        await self._stop_playwright()
+        self.ready = False
+        self.mode = None
+        self._browser = None
+        self._context = None
+        self._page = None
+        self.connection_detail = "not connected"
+        self._connected_profile = None
+        self._connected_profile_name = ""
 
     async def _stop_playwright(self) -> None:
         playwright, self._playwright = self._playwright, None

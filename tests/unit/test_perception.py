@@ -269,6 +269,16 @@ async def test_browser_truncated_snapshot_is_flagged(tmp_path):
     assert "snapshot truncated" in observation.text
 
 
+async def test_browser_observation_reports_the_connected_profile(tmp_path):
+    walker, _, browser = observer(tmp_path)
+    browser.page.profile = "Profile 3"
+    browser.page.profile_name = "iitj.ac.in"
+
+    observation = await walker.observe_browser()
+
+    assert "Chrome profile: Profile 3 — iitj.ac.in" in observation.text
+
+
 async def test_browser_observation_survives_tab_listing_failure(tmp_path):
     walker, _, browser = observer(tmp_path)
 

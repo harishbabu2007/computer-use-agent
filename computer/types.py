@@ -156,6 +156,9 @@ class BrowserPageInfo(BaseModel):
     text: str = ""
     truncated: bool = False
     element_count: int = 0
+    # Chrome profile the agent is connected to (directory and Chrome's label).
+    profile: str = ""
+    profile_name: str = ""
 
 
 class BrowserTargetKind(StrEnum):

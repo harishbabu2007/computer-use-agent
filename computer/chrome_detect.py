@@ -20,6 +20,26 @@ _EXE_CANDIDATES = (
 
 
 @dataclass(slots=True)
+class ChromeProfile:
+    """One Chrome profile: its directory name and Chrome's display name."""
+
+    directory: str
+    name: str = ""
+    extension_state: str = "missing"
+
+    @property
+    def label(self) -> str:
+        return self.name or self.directory
+
+    def describe(self) -> str:
+        details = [self.directory]
+        if self.name and self.name != self.directory:
+            details.append(self.name)
+        suffix = "" if self.extension_state == "enabled" else f", extension {self.extension_state}"
+        return " — ".join(details) + suffix
+
+
+@dataclass(slots=True)
 class ChromeInfo:
     ok: bool
     detail: str
@@ -151,6 +171,84 @@ def _list_profiles(user_data_dir: Path | None) -> list[str]:
     return profiles
 
 
+def _profile_names(user_data_dir: Path | None) -> dict[str, str]:
+    """Directory name -> the display name Chrome shows in its profile menu."""
+    if user_data_dir is None:
+        return {}
+    path = user_data_dir / "Local State"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    profile = payload.get("profile")
+    cache = profile.get("info_cache") if isinstance(profile, dict) else None
+    if not isinstance(cache, dict):
+        return {}
+    names: dict[str, str] = {}
+    for directory, entry in cache.items():
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip():
+            names[str(directory)] = name.strip()
+    return names
+
+
+def list_profiles(info: ChromeInfo) -> list[ChromeProfile]:
+    """Every real profile, with Chrome's display name and extension state."""
+    names = _profile_names(info.user_data_dir)
+    profiles: list[ChromeProfile] = []
+    for directory in info.profiles:
+        profiles.append(
+            ChromeProfile(
+                directory=directory,
+                name=names.get(directory, ""),
+                extension_state=info.extension_state(directory),
+            )
+        )
+    return profiles
+
+
+def resolve_profile(info: ChromeInfo, query: str) -> str:
+    """Map a profile directory or display name to its directory name.
+
+    Accepts ``Profile 3``, ``Default``, a display name such as ``iitj.ac.in``,
+    or a unique fragment of either. Raises ``LookupError`` with the available
+    profiles when the match is missing or ambiguous.
+    """
+    needle = (query or "").strip().casefold()
+    if not needle:
+        raise LookupError("a Chrome profile name is required")
+    profiles = list_profiles(info)
+    if not profiles:
+        raise LookupError(f"no Chrome profiles were found under {info.user_data_dir or 'Chrome'}")
+
+    exact = [
+        profile
+        for profile in profiles
+        if needle in {profile.directory.casefold(), profile.name.casefold()}
+    ]
+    if len(exact) == 1:
+        return exact[0].directory
+    matches = exact or [
+        profile
+        for profile in profiles
+        if needle in profile.directory.casefold() or needle in profile.name.casefold()
+    ]
+    if len(matches) == 1:
+        return matches[0].directory
+    available = "; ".join(profile.describe() for profile in profiles)
+    if matches:
+        raise LookupError(
+            f"profile '{query}' is ambiguous; it matches "
+            + ", ".join(profile.describe() for profile in matches)
+            + f". Available profiles: {available}"
+        )
+    raise LookupError(f"no Chrome profile matched '{query}'. Available profiles: {available}")
+
+
 def detect_chrome(
     *,
     explicit_path: Path | None = None,
@@ -174,7 +272,12 @@ def detect_chrome(
         f"running={'yes' if running else 'no'}",
     ]
     if data_dir:
-        parts.append(f"profiles={', '.join(profiles) or 'none'}")
+        names = _profile_names(data_dir)
+        described = [
+            f"{directory} ({names[directory]})" if names.get(directory) else directory
+            for directory in profiles
+        ]
+        parts.append(f"profiles={', '.join(described) or 'none'}")
     else:
         parts.append("user data dir not found")
     return ChromeInfo(
@@ -223,4 +326,12 @@ def chrome_secure_preferences(info: ChromeInfo, profile: str) -> dict[str, objec
     return payload if isinstance(payload, dict) else {}
 
 
-__all__ = ["ChromeInfo", "chrome_secure_preferences", "detect_chrome", "extension_status"]
+__all__ = [
+    "ChromeInfo",
+    "ChromeProfile",
+    "chrome_secure_preferences",
+    "detect_chrome",
+    "extension_status",
+    "list_profiles",
+    "resolve_profile",
+]

@@ -227,6 +227,11 @@ class Observer:
 
     def _format_browser(self, page: BrowserPageInfo, tab_count: int) -> str:
         lines = ["Chrome state"]
+        if page.profile:
+            profile = page.profile
+            if page.profile_name and page.profile_name != page.profile:
+                profile += f" — {page.profile_name}"
+            lines.append(f"Chrome profile: {profile}")
         position = ""
         if page.tab_index is not None and tab_count:
             position = f" (tab {page.tab_index + 1}/{tab_count})"

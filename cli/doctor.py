@@ -93,7 +93,7 @@ def run_checks(settings: Settings) -> list[Check]:
 
 
 def _windows_checks(settings: Settings) -> list[Check]:
-    from computer.chrome_detect import detect_chrome, extension_status
+    from computer.chrome_detect import detect_chrome, extension_status, resolve_profile
     from computer.desktop.probe import probe_desktop
 
     checks: list[Check] = []
@@ -116,7 +116,11 @@ def _windows_checks(settings: Settings) -> list[Check]:
     if not chrome.ok:
         checks.append(Check("Chrome", "fail", chrome.detail))
     else:
-        usable, extension_detail = extension_status(chrome, settings.chrome_profile_dir)
+        try:
+            profile = resolve_profile(chrome, settings.chrome_profile_dir)
+            usable, extension_detail = extension_status(chrome, profile)
+        except LookupError as exc:
+            usable, extension_detail = False, str(exc)
         if usable:
             status = "ok"
         elif settings.chrome_connection_mode == ChromeMode.EXTENSION:

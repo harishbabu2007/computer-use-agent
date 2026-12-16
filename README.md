@@ -170,13 +170,18 @@ extension mode is the default and the only one that sees your normal sessions.
    <https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm>
 2. Install it **in the profile you actually use**. Check `chrome://extensions`
    while that profile is active, or look at the profile menu in Chrome.
-3. Put the profile *directory* name in `.env`:
+3. Put the profile *directory* name or Chrome's display name in `.env`:
    ```dotenv
    CHROME_CONNECTION_MODE=extension
-   CHROME_PROFILE_DIR=Default      # or Profile 1, Profile 3, ...
+   CHROME_PROFILE_DIR=Default      # or Profile 1, Profile 3, iitj.ac.in, ...
    ```
-   `uv run computer-use-agent doctor` lists the profiles it found. The display
-   name in Chrome ("Work", "Harish") is not the directory name.
+   `uv run computer-use-agent doctor` lists the profiles it found with both the
+   directory and the display name shown in Chrome. Display names work too when
+   they are unambiguous.
+   During a task the agent can also switch profiles itself: `browser_list_profiles`
+   shows the profiles and `browser_connect_profile` reconnects to the one the
+   user named (for example "college" or "iitj.ac.in"). Profile switching is
+   extension-only, and it never falls back to CDP or an isolated launch.
 4. Keep Chrome running, then start the agent. The first connection opens a
    Playwright "connect" tab in that profile. Select the tabs to share and
    approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S` (default 120 s).
@@ -185,7 +190,10 @@ extension mode is the default and the only one that sees your normal sessions.
    longer require the approval page. Treat it as a secret.
 
 Disconnecting only stops Playwright. The agent never closes your browser, and
-shared tabs stay open (`close-tabs-on-disconnect=false`).
+shared tabs stay open (`close-tabs-on-disconnect=false`). After connecting, it
+moves the Chrome window onto the virtual desktop you are currently using, so a
+Chrome that was open on another desktop comes to you instead of acting off
+screen.
 
 ### 2. CDP mode
 
