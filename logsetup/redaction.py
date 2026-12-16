@@ -42,11 +42,11 @@ class RedactionFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            record.msg = redact(str(record.msg), self._secrets)
-            if isinstance(record.args, tuple):
-                record.args = tuple(redact(str(a), self._secrets) for a in record.args)
-            elif isinstance(record.args, dict):
-                record.args = {k: redact(str(v), self._secrets) for k, v in record.args.items()}
+            # Render the record before scrubbing. Rewriting ``record.args`` to
+            # strings would break numeric format specifiers such as ``%d``;
+            # clearing the args afterwards keeps ``getMessage()`` a no-op.
+            record.msg = redact(record.getMessage(), self._secrets)
+            record.args = ()
         except Exception:  # pragma: no cover - logging must never raise
             record.msg = "<unloggable record>"
             record.args = ()
