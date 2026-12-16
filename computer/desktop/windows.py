@@ -193,10 +193,12 @@ def focus_window(hwnd: int) -> None:
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.15)
     if win32gui.GetForegroundWindow() == hwnd:
+        time.sleep(0.1)
         return
     with suppress(win32gui.error):
         win32gui.SetForegroundWindow(hwnd)
     if win32gui.GetForegroundWindow() == hwnd:
+        time.sleep(0.18)
         return
 
     # Foreground lock workaround: a synthetic ALT tap releases the lock.
@@ -211,7 +213,7 @@ def focus_window(hwnd: int) -> None:
             BackendErrorKind.PERMISSION,
             f"Windows refused to activate the window ({exc})",
         ) from exc
-    time.sleep(0.2)
+    time.sleep(0.25)
     if win32gui.GetForegroundWindow() != hwnd:
         raise BackendError(
             BackendErrorKind.PERMISSION,

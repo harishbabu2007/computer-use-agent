@@ -167,6 +167,13 @@ class TypeTextArgs(_Args):
         min_length=1, max_length=4000, description="Text to type into the focused control."
     )
     submit: bool = Field(default=False, description="Press Enter after typing.")
+    replace: bool = Field(
+        default=False,
+        description=(
+            "Select all existing content (Ctrl+A) before typing. Use this in File name / "
+            "search boxes so the new text replaces old content instead of appending to it."
+        ),
+    )
 
 
 class PressKeysArgs(_Args):
@@ -561,7 +568,9 @@ async def _click(args: ClickArgs, ctx: ToolContext) -> dict[str, Any]:
 
 async def _type_text(args: TypeTextArgs, ctx: ToolContext) -> dict[str, Any]:
     desktop = _desktop(ctx)
-    outcome: ActionOutcome = await desktop.type_text(text=args.text, submit=args.submit)
+    outcome: ActionOutcome = await desktop.type_text(
+        text=args.text, submit=args.submit, replace=args.replace
+    )
     result = outcome.model_dump(mode="json")
     # Never echo typed text back into the transcript wholesale.
     result["chars_typed"] = len(args.text)
@@ -876,7 +885,9 @@ def desktop_tools() -> list[Tool]:
         Tool(
             name="desktop_type_text",
             description=(
-                "Type text into the focused control (Unicode safe). Optionally press Enter."
+                "Type text into the focused control (Unicode safe, paced like a human). "
+                "Use replace=true to select-all first, e.g. when filling a dialog's File name "
+                "box that already contains text. Optionally press Enter after a short settle."
             ),
             args_model=TypeTextArgs,
             handler=_type_text,

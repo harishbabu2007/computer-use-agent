@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     chrome_window_timeout_s: float = Field(default=6.0, gt=0)
     app_window_timeout_s: float = Field(default=6.0, gt=0)
 
+    # --- Desktop input pacing --------------------------------------------
+    desktop_type_interval_s: float = Field(default=0.05, ge=0.0, le=0.5)
+    desktop_key_delay_s: float = Field(default=0.08, ge=0.0, le=0.5)
+    desktop_mouse_move_s: float = Field(default=0.3, ge=0.0, le=2.0)
+    desktop_action_settle_s: float = Field(default=0.25, ge=0.0, le=2.0)
+
     # --- Agent budgets ----------------------------------------------------
     agent_max_iterations: int = Field(default=40, ge=1, le=500)
     agent_max_actions: int = Field(default=200, ge=1, le=5000)

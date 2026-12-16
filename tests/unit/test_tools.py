@@ -44,6 +44,14 @@ class FakeDesktop:
             raise self.click_error
         return ActionOutcome(detail="clicked")
 
+    async def type_text(self, **kwargs) -> ActionOutcome:
+        self.calls.append(("type_text", kwargs))
+        return ActionOutcome(detail="typed")
+
+    async def press_keys(self, *, keys: list[str]) -> ActionOutcome:
+        self.calls.append(("press_keys", {"keys": keys}))
+        return ActionOutcome(detail="pressed")
+
     async def tile_windows(
         self,
         *,
@@ -390,6 +398,21 @@ async def test_desktop_move_and_snap_window(tmp_path):
         ),
         ("snap_window", {"title": None, "handle": 77, "position": "right"}),
     ]
+
+
+async def test_desktop_type_text_forwards_replace_flag(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="desktop_type_text",
+        arguments={"text": "sample.txt", "submit": True, "replace": True},
+        ctx=ctx(settings, desktop=desktop, confirm=approve()),
+    )
+
+    assert result.ok
+    assert desktop.calls == [("type_text", {"text": "sample.txt", "submit": True, "replace": True})]
 
 
 async def test_desktop_open_application_accepts_vscode(tmp_path):

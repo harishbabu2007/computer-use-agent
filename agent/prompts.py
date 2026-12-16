@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 from config.settings import SafetyMode, Settings
 
@@ -66,9 +67,19 @@ Operating rules:
     desktop_list_windows, desktop_ui_tree, desktop_click, desktop_type_text,
     desktop_press_keys, desktop_scroll, desktop_drag and desktop_screenshot.
     Observe with desktop_ui_tree or desktop_screenshot after each action.
+15. Input is paced like a human; do not repeat the same action just because it
+    took a moment. Use replace=true on desktop_type_text when overwriting an
+    existing value such as a File name field.
+16. In Save/Open dialogs: after Ctrl+S or Ctrl+O, find the dialog with
+    desktop_list_windows or desktop_ui_tree (title usually "Save As" or "Open"),
+    click the File name edit field, type the full path with replace=true, press
+    Enter, then verify the dialog closed and the document title/contents changed
+    before claiming success. Use the Downloads path listed under Environment
+    instead of guessing a user name.
 
 Environment:
 - OS: Windows 11, local interactive session (no administrator privileges)
+- User profile: {home} (Downloads: {downloads})
 - Time: {now}
 - Chrome connection: {chrome_mode} (profile: {chrome_profile})
 - Vision: {vision_mode}; Safety: {safety}{dry_run}
@@ -88,8 +99,11 @@ def build_system_prompt(settings: Settings) -> str:
         safety += (
             " (clicks and typing run without confirmation; destructive actions need confirmation)"
         )
+    home = Path.home()
     return _SYSTEM.format(
         max_batch=settings.agent_max_batch_actions,
+        home=home,
+        downloads=home / "Downloads",
         now=datetime.now().strftime("%A %d %B %Y, %H:%M"),
         chrome_mode=settings.chrome_connection_mode.value,
         chrome_profile=settings.chrome_profile_dir,

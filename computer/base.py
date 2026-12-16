@@ -86,7 +86,12 @@ class DesktopBackend(Protocol):
     ) -> ActionOutcome: ...
 
     async def type_text(
-        self, *, text: str, submit: bool = False, interval_s: float = 0.0
+        self,
+        *,
+        text: str,
+        submit: bool = False,
+        interval_s: float | None = None,
+        replace: bool = False,
     ) -> ActionOutcome: ...
 
     async def press_keys(self, *, keys: list[str]) -> ActionOutcome: ...

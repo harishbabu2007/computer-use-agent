@@ -129,14 +129,31 @@ class DesktopController(DesktopBackend):
         return await self._worker.run(self._click, x, y, element_id, button, clicks)
 
     async def type_text(
-        self, *, text: str, submit: bool = False, interval_s: float = 0.0
+        self,
+        *,
+        text: str,
+        submit: bool = False,
+        interval_s: float | None = None,
+        replace: bool = False,
     ) -> ActionOutcome:
+        interval = self.settings.desktop_type_interval_s if interval_s is None else interval_s
         return await self._worker.run(
-            keyboard.type_text, text, submit=submit, interval_s=interval_s
+            keyboard.type_text,
+            text,
+            submit=submit,
+            interval_s=interval,
+            key_delay_s=self.settings.desktop_key_delay_s,
+            settle_s=self.settings.desktop_action_settle_s,
+            replace=replace,
         )
 
     async def press_keys(self, *, keys: list[str]) -> ActionOutcome:
-        return await self._worker.run(keyboard.press_keys, keys)
+        return await self._worker.run(
+            keyboard.press_keys,
+            keys,
+            key_delay_s=self.settings.desktop_key_delay_s,
+            settle_s=self.settings.desktop_action_settle_s,
+        )
 
     async def scroll(
         self,
@@ -146,7 +163,15 @@ class DesktopController(DesktopBackend):
         x: int | None = None,
         y: int | None = None,
     ) -> ActionOutcome:
-        return await self._worker.run(mouse.scroll_at, direction, amount, x=x, y=y)
+        return await self._worker.run(
+            mouse.scroll_at,
+            direction,
+            amount,
+            x=x,
+            y=y,
+            move_duration_s=self.settings.desktop_mouse_move_s,
+            settle_s=self.settings.desktop_action_settle_s,
+        )
 
     async def drag(
         self,
@@ -157,7 +182,16 @@ class DesktopController(DesktopBackend):
         to_y: int,
         duration_s: float = 0.4,
     ) -> ActionOutcome:
-        return await self._worker.run(mouse.drag, from_x, from_y, to_x, to_y, duration_s=duration_s)
+        return await self._worker.run(
+            mouse.drag,
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            duration_s=duration_s,
+            move_duration_s=self.settings.desktop_mouse_move_s,
+            settle_s=self.settings.desktop_action_settle_s,
+        )
 
     async def wait(self, seconds: float) -> None:
         await self._worker.run(time.sleep, max(0.0, seconds))
@@ -457,14 +491,27 @@ class DesktopController(DesktopBackend):
             hwnd = reader.element_window(element_id)
             if hwnd:
                 windows.focus_window(hwnd)
-            outcome = mouse.click_element(element, button=button, clicks=clicks)
+            outcome = mouse.click_element(
+                element,
+                button=button,
+                clicks=clicks,
+                move_duration_s=self.settings.desktop_mouse_move_s,
+                settle_s=self.settings.desktop_action_settle_s,
+            )
             outcome.data.setdefault("element_id", element_id)
             return outcome
         if x is None or y is None:
             raise BackendError(
                 BackendErrorKind.INVALID_STATE, "provide an element id or both x and y"
             )
-        return mouse.click_at(x, y, button=button, clicks=clicks)
+        return mouse.click_at(
+            x,
+            y,
+            button=button,
+            clicks=clicks,
+            move_duration_s=self.settings.desktop_mouse_move_s,
+            settle_s=self.settings.desktop_action_settle_s,
+        )
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"DesktopController(ready={self.ready})"

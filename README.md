@@ -205,7 +205,12 @@ extension mode is the default and the only one that sees your normal sessions.
    `desktop_press_keys`, `desktop_drag`, `desktop_scroll` and
    `desktop_screenshot`. Windows APIs own app/window lifecycle; Playwright is
    still required for the page DOM because Chrome does not expose web-page
-   content through Windows UI Automation.
+   content through Windows UI Automation. Desktop typing, key chords, clicks,
+   scrolling and drags are paced like a human so real apps and file dialogs do
+   not drop characters or miss modifier keys; tune the defaults with
+   `DESKTOP_TYPE_INTERVAL_S`, `DESKTOP_KEY_DELAY_S`, `DESKTOP_MOUSE_MOVE_S`
+   and `DESKTOP_ACTION_SETTLE_S`. `desktop_type_text(replace=true)` selects all
+   existing text first, which is useful for dialog File name fields.
 5. The connection opens a Playwright "connect" tab in that profile. Select the
    tabs to share and approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S`
    (default 120 s).
@@ -378,6 +383,7 @@ Key groups:
 | FreeLLMAPI | `FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `FREELLMAPI_MODEL`, `FREELLMAPI_TIMEOUT_S`, `FREELLMAPI_FIRST_EVENT_TIMEOUT_S` |
 | Gemini | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` |
 | Chrome / windows | `CHROME_CONNECTION_MODE`, `CHROME_PROFILE_DIR`, `CHROME_EXECUTABLE_PATH`, `CHROME_USER_DATA_DIR`, `CHROME_CDP_URL`, `CHROME_AUTOMATION_PROFILE_DIR`, `PLAYWRIGHT_EXTENSION_TOKEN`, `CHROME_CONNECT_TIMEOUT_S`, `CHROME_WINDOW_TIMEOUT_S`, `APP_WINDOW_TIMEOUT_S` |
+| Desktop input pacing | `DESKTOP_TYPE_INTERVAL_S`, `DESKTOP_KEY_DELAY_S`, `DESKTOP_MOUSE_MOVE_S`, `DESKTOP_ACTION_SETTLE_S` |
 | Budgets | `AGENT_MAX_ITERATIONS`, `AGENT_MAX_ACTIONS`, `AGENT_MAX_BATCH_ACTIONS`, `AGENT_MAX_RECOVERY_ATTEMPTS`, `AGENT_MAX_TASK_SECONDS`, `MODEL_REQUEST_TIMEOUT_S`, `MODEL_STREAM_IDLE_TIMEOUT_S`, `MODEL_TEMPERATURE`, `TOOL_TIMEOUT_S` |
 | Perception | `VISION_MODE`, `SCREENSHOT_MAX_EDGE`, `SCREENSHOT_JPEG_QUALITY`, `UI_TREE_MAX_NODES`, `UI_TREE_MAX_DEPTH`, `UI_NAME_MAX_CHARS`, `OCR_ENABLED`, `BROWSER_ALLOW_JS_EVAL` |
 | Memory | `DB_PATH`, `CONTEXT_BUDGET_TOKENS`, `CONTEXT_KEEP_RECENT_MESSAGES`, `SCREENSHOT_RETENTION_HOURS` |
