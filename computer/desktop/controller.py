@@ -1,0 +1,199 @@
+"""Concrete desktop backend: all native work happens on one COM worker thread."""
+
+from __future__ import annotations
+
+import logging
+import time
+
+from computer.base import DesktopBackend
+from computer.desktop import keyboard, mouse, screenshot, virtual_desktop, windows
+from computer.desktop.accessibility import UiTreeReader
+from computer.desktop.dpi import enable_dpi_awareness
+from computer.desktop.worker import ComWorker
+from computer.types import (
+    ActionOutcome,
+    BackendError,
+    BackendErrorKind,
+    Direction,
+    MouseButton,
+    Rect,
+    ScreenCapture,
+    UiNode,
+    VirtualDesktopInfo,
+    WindowInfo,
+)
+from config.settings import Settings
+
+log = logging.getLogger("agent.desktop.controller")
+
+
+class DesktopController(DesktopBackend):
+    """Async facade over Win32/UIA/pyautogui. Safe to construct before COM setup."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._worker = ComWorker("desktop")
+        self._reader: UiTreeReader | None = None
+        self.ready = True
+
+    # --- async interface --------------------------------------------------
+    async def capture_screen(self, *, region: Rect | None = None) -> ScreenCapture:
+        return await self._worker.run(self._capture, region)
+
+    async def list_windows(self, *, include_minimized: bool = True) -> list[WindowInfo]:
+        return await self._worker.run(windows.list_windows, include_minimized=include_minimized)
+
+    async def focus_window(
+        self, *, title: str | None = None, handle: int | None = None
+    ) -> WindowInfo:
+        return await self._worker.run(self._focus, title, handle)
+
+    async def close_window(
+        self, *, title: str | None = None, handle: int | None = None
+    ) -> ActionOutcome:
+        return await self._worker.run(self._close, title, handle)
+
+    async def ui_tree(
+        self,
+        *,
+        title: str | None = None,
+        handle: int | None = None,
+        max_nodes: int = 400,
+        max_depth: int = 12,
+        name_max_chars: int = 80,
+    ) -> list[UiNode]:
+        return await self._worker.run(
+            self._ui_tree, title, handle, max_nodes, max_depth, name_max_chars
+        )
+
+    async def click(
+        self,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        element_id: str | None = None,
+        button: MouseButton = "left",
+        clicks: int = 1,
+    ) -> ActionOutcome:
+        return await self._worker.run(self._click, x, y, element_id, button, clicks)
+
+    async def type_text(
+        self, *, text: str, submit: bool = False, interval_s: float = 0.0
+    ) -> ActionOutcome:
+        return await self._worker.run(
+            keyboard.type_text, text, submit=submit, interval_s=interval_s
+        )
+
+    async def press_keys(self, *, keys: list[str]) -> ActionOutcome:
+        return await self._worker.run(keyboard.press_keys, keys)
+
+    async def scroll(
+        self,
+        *,
+        direction: Direction = "down",
+        amount: int = 3,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> ActionOutcome:
+        return await self._worker.run(mouse.scroll_at, direction, amount, x=x, y=y)
+
+    async def drag(
+        self,
+        *,
+        from_x: int,
+        from_y: int,
+        to_x: int,
+        to_y: int,
+        duration_s: float = 0.4,
+    ) -> ActionOutcome:
+        return await self._worker.run(mouse.drag, from_x, from_y, to_x, to_y, duration_s=duration_s)
+
+    async def wait(self, seconds: float) -> None:
+        await self._worker.run(time.sleep, max(0.0, seconds))
+
+    async def switch_virtual_desktop(
+        self, *, index: int | None = None, direction: str | None = None
+    ) -> VirtualDesktopInfo:
+        return await self._worker.run(virtual_desktop.switch, index, direction)
+
+    async def aclose(self) -> None:
+        self._worker.shutdown()
+
+    # --- worker-thread implementations -----------------------------------
+    def _capture(self, region: Rect | None) -> ScreenCapture:
+        enable_dpi_awareness()
+        return screenshot.grab_screen(self.settings, region=region)
+
+    def _reader_for(self) -> UiTreeReader:
+        if self._reader is None:
+            self._reader = UiTreeReader()
+        return self._reader
+
+    def _resolve_target(self, title: str | None, handle: int | None) -> int:
+        if title is None and handle is None:
+            import win32gui
+
+            hwnd = win32gui.GetForegroundWindow()
+            if not hwnd:
+                raise BackendError(
+                    BackendErrorKind.NOT_FOUND, "there is no foreground window to act on"
+                )
+            return hwnd
+        return windows.find_window(title=title, handle=handle)
+
+    def _focus(self, title: str | None, handle: int | None) -> WindowInfo:
+        hwnd = windows.find_window(title=title, handle=handle)
+        windows.focus_window(hwnd)
+        return windows.describe_window(hwnd, foreground=hwnd)
+
+    def _close(self, title: str | None, handle: int | None) -> ActionOutcome:
+        hwnd = windows.find_window(title=title, handle=handle)
+        title_text = windows.describe_window(hwnd).title
+        windows.request_close(hwnd)
+        return ActionOutcome(detail=f"sent close to '{title_text}'", data={"handle": hwnd})
+
+    def _ui_tree(
+        self,
+        title: str | None,
+        handle: int | None,
+        max_nodes: int,
+        max_depth: int,
+        name_max_chars: int,
+    ) -> list[UiNode]:
+        hwnd = self._resolve_target(title, handle)
+        reader = self._reader_for()
+        return reader.read(
+            hwnd,
+            max_nodes=max_nodes,
+            max_depth=max_depth,
+            name_max_chars=name_max_chars,
+        )
+
+    def _click(
+        self,
+        x: int | None,
+        y: int | None,
+        element_id: str | None,
+        button: str,
+        clicks: int,
+    ) -> ActionOutcome:
+        if element_id:
+            reader = self._reader_for()
+            element = reader.resolve(element_id)
+            hwnd = reader.element_window(element_id)
+            if hwnd:
+                windows.focus_window(hwnd)
+            outcome = mouse.click_element(element, button=button, clicks=clicks)
+            outcome.data.setdefault("element_id", element_id)
+            return outcome
+        if x is None or y is None:
+            raise BackendError(
+                BackendErrorKind.INVALID_STATE, "provide an element id or both x and y"
+            )
+        return mouse.click_at(x, y, button=button, clicks=clicks)
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"DesktopController(ready={self.ready})"
+
+
+__all__ = ["DesktopController"]

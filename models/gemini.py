@@ -1,0 +1,347 @@
+"""Google Gemini adapter (official google-genai SDK).
+
+Uses the async client, native function declarations (automatic function calling
+disabled — the agent owns tool execution), inline image parts and JSON-schema
+structured output.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import suppress
+from typing import Any
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+
+from config.settings import Settings
+from models.base import BaseModelProvider, Capabilities, ErrorKind, HealthStatus, ProviderError
+from models.schemas import (
+    FinishReason,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StreamEvent,
+    ToolCall,
+    Usage,
+)
+
+log = logging.getLogger("agent.models.gemini")
+
+
+class GeminiProvider(BaseModelProvider):
+    name = "gemini"
+    capabilities = Capabilities(
+        vision=True, tools=True, streaming=True, json_schema=True, max_context=1_000_000
+    )
+
+    def __init__(self, settings: Settings) -> None:
+        self._model = settings.gemini_model
+        self._fallback_model = settings.gemini_fallback_model
+        self._client = genai.Client(api_key=settings.gemini_api_key.get_secret_value())
+        self._using_fallback = False
+
+    @property
+    def model(self) -> str:
+        return self._fallback_model if self._using_fallback else self._model
+
+    def model_for(self, request: ModelRequest) -> str:
+        override = request.meta.get("gemini_model")
+        return str(override) if override else self.model
+
+    # --- mapping ----------------------------------------------------------
+    def _to_contents(self, messages: list[ModelMessage]) -> list[types.Content]:
+        contents: list[types.Content] = []
+        for message in messages:
+            if message.role == "system":
+                continue  # system_instruction is set on the config
+            if message.role == "tool" and message.tool_result is not None:
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name=message.tool_result.name,
+                                response={"result": message.tool_result.content},
+                            )
+                        ],
+                    )
+                )
+                continue
+            parts: list[types.Part] = []
+            for part in message.parts:
+                if isinstance(part, types.Part):  # pragma: no cover - defensive
+                    parts.append(part)
+            for block in message.parts:
+                if getattr(block, "type", None) == "text" and block.text:
+                    parts.append(types.Part.from_text(text=block.text))
+                elif getattr(block, "type", None) == "image":
+                    parts.append(types.Part.from_bytes(data=block.data, mime_type=block.mime_type))
+            for call in message.tool_calls:
+                parts.append(
+                    types.Part(
+                        function_call=types.FunctionCall(name=call.name, args=call.arguments)
+                    )
+                )
+            if not parts:
+                continue
+            contents.append(
+                types.Content(role="model" if message.role == "assistant" else "user", parts=parts)
+            )
+        return contents
+
+    def _to_tools(self, request: ModelRequest) -> list[types.Tool] | None:
+        if not request.tools:
+            return None
+        declarations = [
+            types.FunctionDeclaration(
+                name=tool.name,
+                description=tool.description,
+                parameters_json_schema=tool.parameters,
+            )
+            for tool in request.tools
+        ]
+        return [types.Tool(function_declarations=declarations)]
+
+    def _build_config(self, request: ModelRequest) -> types.GenerateContentConfig:
+        kwargs: dict[str, Any] = {"temperature": request.temperature}
+        if request.system:
+            kwargs["system_instruction"] = request.system
+        if request.max_output_tokens:
+            kwargs["max_output_tokens"] = request.max_output_tokens
+        tools = self._to_tools(request)
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_config"] = types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(
+                    mode="ANY" if request.tool_choice == "required" else "AUTO"
+                )
+            )
+            kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
+                disable=True
+            )
+        elif request.response_schema is not None:
+            kwargs["response_mime_type"] = "application/json"
+            kwargs["response_schema"] = request.response_schema
+        return types.GenerateContentConfig(**kwargs)
+
+    # --- generate ---------------------------------------------------------
+    async def generate(self, request: ModelRequest) -> ModelResponse:
+        started = time.perf_counter()
+        model = self.model_for(request)
+        try:
+            async with asyncio.timeout(max(5.0, request.timeout_s)):
+                response = await self._client.aio.models.generate_content(
+                    model=model,
+                    contents=self._to_contents(request.messages),
+                    config=self._build_config(request),
+                )
+        except Exception as exc:
+            raise self._classify(exc) from exc
+
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return self._parse_response(response, model, latency_ms)
+
+    def _parse_response(
+        self, response: types.GenerateContentResponse, model: str, latency_ms: int
+    ) -> ModelResponse:
+        candidates = response.candidates or []
+        if not candidates:
+            blocked = getattr(response, "prompt_feedback", None)
+            raise ProviderError(
+                ErrorKind.CONTENT_BLOCKED,
+                f"no candidates returned (block_reason={getattr(blocked, 'block_reason', None)})",
+                provider=self.name,
+            )
+        candidate = candidates[0]
+        parts = list(getattr(candidate.content, "parts", None) or []) if candidate.content else []
+        text_parts = [
+            part.text
+            for part in parts
+            if getattr(part, "text", None) and not getattr(part, "thought", False)
+        ]
+        tool_calls: list[ToolCall] = []
+        function_calls = getattr(response, "function_calls", None) or []
+        for call in function_calls:
+            tool_calls.append(
+                ToolCall(
+                    id=f"gemini-{uuid.uuid4().hex[:12]}",
+                    name=call.name or "",
+                    arguments=dict(call.args or {}),
+                )
+            )
+        if not tool_calls:
+            for part in parts:
+                if getattr(part, "function_call", None):
+                    tool_calls.append(
+                        ToolCall(
+                            id=f"gemini-{uuid.uuid4().hex[:12]}",
+                            name=part.function_call.name or "",
+                            arguments=dict(part.function_call.args or {}),
+                        )
+                    )
+
+        raw_finish = getattr(candidate, "finish_reason", None)
+        finish_name = getattr(raw_finish, "name", str(raw_finish or "")).upper()
+        if tool_calls:
+            finish_reason = FinishReason.TOOL_CALLS
+        elif finish_name == "STOP":
+            finish_reason = FinishReason.STOP
+        elif finish_name == "MAX_TOKENS":
+            finish_reason = FinishReason.LENGTH
+        elif finish_name in {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT"}:
+            finish_reason = FinishReason.CONTENT_FILTER
+        else:
+            finish_reason = FinishReason.UNKNOWN
+
+        usage_meta = getattr(response, "usage_metadata", None)
+        return ModelResponse(
+            text="".join(text_parts),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            usage=Usage(
+                prompt_tokens=getattr(usage_meta, "prompt_token_count", None),
+                completion_tokens=getattr(usage_meta, "candidates_token_count", None),
+                source="provider" if usage_meta else "estimated",
+            ),
+            provider=self.name,
+            model=model,
+            latency_ms=latency_ms,
+            raw_meta={"finish_reason_raw": str(raw_finish)},
+        )
+
+    # --- streaming --------------------------------------------------------
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        model = self.model_for(request)
+        tool_calls: list[ToolCall] = []
+        finish_name = ""
+        try:
+            stream = await self._client.aio.models.generate_content_stream(
+                model=model,
+                contents=self._to_contents(request.messages),
+                config=self._build_config(request),
+            )
+            async for chunk in stream:
+                candidates = chunk.candidates or []
+                if candidates:
+                    candidate = candidates[0]
+                    raw_finish = getattr(candidate, "finish_reason", None)
+                    if raw_finish is not None:
+                        finish_name = getattr(raw_finish, "name", str(raw_finish))
+                    parts = (
+                        list(getattr(candidate.content, "parts", None) or [])
+                        if candidate.content
+                        else []
+                    )
+                    for part in parts:
+                        if getattr(part, "text", None) and not getattr(part, "thought", False):
+                            yield StreamEvent(type="text", text=part.text)
+                        if getattr(part, "function_call", None):
+                            tool_calls.append(
+                                ToolCall(
+                                    id=f"gemini-{uuid.uuid4().hex[:12]}",
+                                    name=part.function_call.name or "",
+                                    arguments=dict(part.function_call.args or {}),
+                                )
+                            )
+        except Exception as exc:
+            yield StreamEvent(type="error", error=self._classify(exc).as_info())
+            return
+
+        if tool_calls:
+            yield StreamEvent(
+                type="tool_call", tool_calls=tool_calls, finish_reason=FinishReason.TOOL_CALLS
+            )
+        else:
+            finish = (
+                FinishReason.STOP if finish_name.upper() in {"STOP", ""} else FinishReason.UNKNOWN
+            )
+            yield StreamEvent(type="done", finish_reason=finish)
+
+    # --- health -----------------------------------------------------------
+    async def health_check(self) -> HealthStatus:
+        started = time.perf_counter()
+        try:
+            async with asyncio.timeout(12.0):
+                model = await self._client.aio.models.get(model=self._model)
+            latency = int((time.perf_counter() - started) * 1000)
+            name = getattr(model, "name", self._model)
+            return HealthStatus(ok=True, detail=f"{name} available", latency_ms=latency)
+        except Exception as exc:
+            if isinstance(exc, AttributeError):
+                return HealthStatus(ok=True, detail=f"{self._model} configured (no metadata probe)")
+            return HealthStatus(ok=False, detail=self._classify(exc).message)
+
+    async def aclose(self) -> None:
+        with suppress(Exception):  # pragma: no cover - best effort
+            await self._client.aio.aclose()
+
+    # --- errors -----------------------------------------------------------
+    def _classify(self, exc: Exception) -> ProviderError:
+        if isinstance(exc, ProviderError):
+            return exc
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            return ProviderError(ErrorKind.TIMEOUT, "Gemini request timed out", provider=self.name)
+        code = _status_code(exc)
+        message = str(exc).replace("\n", " ")[:300]
+        if code == 429 or "RESOURCE_EXHAUSTED" in message:
+            kind = (
+                ErrorKind.QUOTA_EXHAUSTED
+                if "per day" in message.lower() or "daily" in message.lower()
+                else ErrorKind.RATE_LIMIT
+            )
+            return ProviderError(
+                kind,
+                f"Gemini quota/rate limit: {message}",
+                provider=self.name,
+                status=code or 429,
+                retry_after_s=60.0,
+            )
+        if code in (401, 403) or "API key" in message:
+            return ProviderError(
+                ErrorKind.AUTH,
+                "Gemini rejected the API key. Check GEMINI_API_KEY.",
+                provider=self.name,
+                status=code,
+            )
+        if code == 404:
+            return ProviderError(
+                ErrorKind.BAD_REQUEST,
+                f"Gemini model not found (check GEMINI_MODEL): {message}",
+                provider=self.name,
+                status=404,
+            )
+        if code == 400:
+            lowered = message.lower()
+            if "safety" in lowered or "blocked" in lowered:
+                return ProviderError(
+                    ErrorKind.CONTENT_BLOCKED, message, provider=self.name, status=400
+                )
+            return ProviderError(ErrorKind.BAD_REQUEST, message, provider=self.name, status=400)
+        if code and code >= 500:
+            return ProviderError(ErrorKind.TRANSIENT, message, provider=self.name, status=code)
+        return ProviderError(ErrorKind.UNKNOWN, message, provider=self.name, status=code)
+
+    def use_fallback_model(self) -> None:
+        """Switch to GEMINI_FALLBACK_MODEL after repeated quota exhaustion."""
+        if not self._using_fallback:
+            log.warning("Gemini switching to fallback model %s", self._fallback_model)
+            self._using_fallback = True
+
+
+def _status_code(exc: Exception) -> int | None:
+    for attribute in ("code", "status_code", "status"):
+        raw = getattr(exc, attribute, None)
+        if isinstance(raw, int):
+            return raw
+    if isinstance(exc, genai_errors.APIError):
+        try:
+            return int(exc.code)
+        except (TypeError, ValueError):
+            return None
+    return None

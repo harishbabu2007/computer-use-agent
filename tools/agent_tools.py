@@ -1,0 +1,795 @@
+"""The v1 tool catalogue: real desktop control, real Chrome, task completion.
+
+Every tool validates its arguments with Pydantic, declares a risk level and
+talks only to the backend protocols in `computer.base`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from computer.types import (
+    ActionOutcome,
+    BrowserPageInfo,
+    BrowserTargetKind,
+    Direction,
+    MouseButton,
+    Rect,
+    ScreenCapture,
+    UiNode,
+    WindowInfo,
+)
+from config.settings import Settings
+from tools.registry import Tool, ToolRegistry
+from tools.schemas import RiskLevel, ToolContext, ToolError, ToolErrorKind
+
+log = logging.getLogger("agent.tools.actions")
+
+_ARIA_PREVIEW_CHARS = 20_000
+_URL_RE = re.compile(r"^(https?://|file://|about:)[^\s]+$", re.IGNORECASE)
+
+
+class _Args(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+# ---------------------------------------------------------------------------
+# Desktop argument models
+# ---------------------------------------------------------------------------
+
+
+class ScreenshotArgs(_Args):
+    region: Rect | None = Field(
+        default=None, description="Optional screen region to capture; omit for the full screen."
+    )
+
+
+class ListWindowsArgs(_Args):
+    include_minimized: bool = Field(
+        default=True, description="Include minimized windows in the listing."
+    )
+
+
+class WindowSelector(_Args):
+    title: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="Case-insensitive substring of the window title.",
+    )
+    handle: int | None = Field(default=None, description="Exact window handle, if known.")
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> Self:
+        if self.title is None and self.handle is None:
+            raise ValueError("provide either 'title' or 'handle'")
+        return self
+
+
+class UiTreeArgs(_Args):
+    title: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="Window title substring; omit to use the foreground window.",
+    )
+    handle: int | None = Field(default=None, description="Exact window handle, if known.")
+    max_nodes: int = Field(default=400, ge=20, le=2000)
+    max_depth: int = Field(default=12, ge=1, le=40)
+
+
+class ClickArgs(_Args):
+    x: int | None = Field(default=None, description="Screen x coordinate.")
+    y: int | None = Field(default=None, description="Screen y coordinate.")
+    element_id: str | None = Field(
+        default=None, description="Element id from desktop_ui_tree; preferred over coordinates."
+    )
+    button: MouseButton = Field(default="left")
+    clicks: int = Field(default=1, ge=1, le=3)
+
+    @model_validator(mode="after")
+    def _target_present(self) -> Self:
+        if self.element_id is None and (self.x is None or self.y is None):
+            raise ValueError("provide 'element_id' or both 'x' and 'y'")
+        return self
+
+
+class TypeTextArgs(_Args):
+    text: str = Field(
+        min_length=1, max_length=4000, description="Text to type into the focused control."
+    )
+    submit: bool = Field(default=False, description="Press Enter after typing.")
+
+
+class PressKeysArgs(_Args):
+    keys: list[str] = Field(
+        min_length=1,
+        max_length=6,
+        description="Key combination, e.g. ['ctrl','l'] or ['enter'].",
+    )
+
+
+class ScrollArgs(_Args):
+    direction: Direction = Field(default="down")
+    amount: int = Field(default=3, ge=1, le=30, description="Wheel notches.")
+    x: int | None = Field(default=None, description="Point to scroll at; defaults to the cursor.")
+    y: int | None = None
+
+
+class DragArgs(_Args):
+    from_x: int
+    from_y: int
+    to_x: int
+    to_y: int
+    duration_s: float = Field(default=0.4, ge=0.1, le=5.0)
+
+
+class WaitArgs(_Args):
+    seconds: float = Field(default=1.0, ge=0.1, le=30.0)
+
+
+class VirtualDesktopArgs(_Args):
+    index: int | None = Field(default=None, ge=0, le=16, description="Zero-based desktop index.")
+    direction: Literal["next", "previous"] | None = Field(
+        default=None, description="Move one desktop left or right."
+    )
+
+    @model_validator(mode="after")
+    def _one(self) -> Self:
+        if (self.index is None) == (self.direction is None):
+            raise ValueError("provide exactly one of 'index' or 'direction'")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Browser argument models
+# ---------------------------------------------------------------------------
+
+
+class BrowserOpenArgs(_Args):
+    url: str = Field(description="Absolute URL to open, e.g. https://example.com.")
+    new_tab: bool = Field(
+        default=False, description="Open in a new tab instead of the current one."
+    )
+
+    @model_validator(mode="after")
+    def _valid_url(self) -> Self:
+        if not _URL_RE.match(self.url):
+            raise ValueError("url must start with http://, https://, file:// or about:")
+        return self
+
+
+class BrowserSnapshotArgs(_Args):
+    max_chars: int = Field(default=20_000, ge=1_000, le=40_000)
+
+
+class BrowserClickArgs(_Args):
+    target: str = Field(
+        min_length=1,
+        max_length=300,
+        description=(
+            "Element to act on: visible text, 'role:name' (for example 'button:Sign in'), "
+            "label, placeholder, CSS selector, or a ref such as 'e12' from browser_snapshot."
+        ),
+    )
+    target_kind: BrowserTargetKind = Field(
+        default=BrowserTargetKind.TEXT,
+        description=(
+            "How to interpret 'target'. Prefer 'ref' (from the latest browser_snapshot) "
+            "or 'text'; 'role' expects 'role:name'."
+        ),
+    )
+    button: MouseButton = Field(default="left")
+
+
+class BrowserTypeArgs(_Args):
+    text: str = Field(min_length=1, max_length=4000)
+    target: str | None = Field(
+        default=None,
+        max_length=300,
+        description="Element to fill first; omit to type into the focused element.",
+    )
+    submit: bool = Field(default=False, description="Press Enter after typing.")
+
+
+class BrowserPressKeyArgs(_Args):
+    key: str = Field(min_length=1, max_length=40, description="e.g. Enter, Escape, Tab, Control+L.")
+
+
+class BrowserScrollArgs(_Args):
+    direction: Direction = Field(default="down")
+    amount: int = Field(default=3, ge=1, le=30)
+
+
+class BrowserNavigateArgs(_Args):
+    action: Literal["back", "forward", "reload"] = Field(default="back")
+    hard: bool = Field(default=False, description="For reload: bypass the cache.")
+
+
+class SwitchTabArgs(_Args):
+    index: int | None = Field(default=None, ge=0, le=200)
+    title_contains: str | None = Field(default=None, max_length=200)
+    url_contains: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _one(self) -> Self:
+        chosen = [self.index, self.title_contains, self.url_contains]
+        if sum(value is not None for value in chosen) != 1:
+            raise ValueError("provide exactly one of 'index', 'title_contains', 'url_contains'")
+        return self
+
+
+class CloseTabArgs(_Args):
+    index: int | None = Field(default=None, ge=0, le=200)
+
+
+class EvalJsArgs(_Args):
+    script: str = Field(
+        min_length=1, max_length=4000, description="JavaScript expression evaluated in the page."
+    )
+
+
+class TaskCompleteArgs(_Args):
+    summary: str = Field(
+        min_length=3,
+        max_length=2000,
+        description="What was achieved, with concrete evidence (URLs, window titles, values).",
+    )
+    success: bool = Field(default=True, description="False if the objective could not be achieved.")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _desktop(ctx: ToolContext) -> Any:
+    if ctx.desktop is None:
+        raise ToolError(
+            ToolErrorKind.UNAVAILABLE, "desktop control is not available in this session"
+        )
+    return ctx.desktop
+
+
+def _browser(ctx: ToolContext) -> Any:
+    if ctx.browser is None:
+        raise ToolError(
+            ToolErrorKind.UNAVAILABLE,
+            "Chrome control is not available in this session (check CHROME_CONNECTION_MODE)",
+        )
+    return ctx.browser
+
+
+def _emit_screenshot(ctx: ToolContext, capture: ScreenCapture) -> None:
+    if ctx.on_screenshot is None:
+        return
+    try:
+        ctx.on_screenshot(capture)
+    except Exception:
+        log.warning("screenshot callback failed", exc_info=True)
+
+
+def _render_nodes(nodes: list[UiNode], name_max: int) -> str:
+    lines = [node.line(name_max) for node in nodes]
+    text = "\n".join(lines)
+    if len(text) > _ARIA_PREVIEW_CHARS:
+        text = text[:_ARIA_PREVIEW_CHARS] + "\n… (truncated)"
+    return text
+
+
+def _jsonable(value: Any) -> Any:
+    try:
+        json.dumps(value)
+        return value
+    except TypeError:
+        return str(value)
+
+
+# ---------------------------------------------------------------------------
+# Desktop handlers
+# ---------------------------------------------------------------------------
+
+
+async def _screenshot(args: ScreenshotArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    capture: ScreenCapture = await desktop.capture_screen(region=args.region)
+    _emit_screenshot(ctx, capture)
+    payload = capture.public_dict()
+    payload["attached"] = ctx.on_screenshot is not None
+    return payload
+
+
+async def _list_windows(args: ListWindowsArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    windows: list[WindowInfo] = await desktop.list_windows(include_minimized=args.include_minimized)
+    return {
+        "count": len(windows),
+        "windows": [
+            {
+                "handle": window.handle,
+                "title": window.title,
+                "process": window.process,
+                "foreground": window.is_foreground,
+                "minimized": window.is_minimized,
+                "rect": window.rect.as_dict() if window.rect else None,
+            }
+            for window in windows
+        ],
+    }
+
+
+async def _focus_window(args: WindowSelector, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    info: WindowInfo = await desktop.focus_window(title=args.title, handle=args.handle)
+    return {
+        "title": info.title,
+        "handle": info.handle,
+        "rect": info.rect.as_dict() if info.rect else None,
+    }
+
+
+async def _close_window(args: WindowSelector, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    outcome: ActionOutcome = await desktop.close_window(title=args.title, handle=args.handle)
+    return outcome.model_dump(mode="json")
+
+
+async def _ui_tree(args: UiTreeArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    nodes: list[UiNode] = await desktop.ui_tree(
+        title=args.title,
+        handle=args.handle,
+        max_nodes=args.max_nodes,
+        max_depth=args.max_depth,
+        name_max_chars=ctx.settings.ui_name_max_chars,
+    )
+    return {
+        "count": len(nodes),
+        "rendered": _render_nodes(nodes, ctx.settings.ui_name_max_chars),
+        "elements": [node.model_dump(mode="json", exclude_none=True) for node in nodes],
+    }
+
+
+async def _click(args: ClickArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    outcome: ActionOutcome = await desktop.click(
+        x=args.x,
+        y=args.y,
+        element_id=args.element_id,
+        button=args.button,
+        clicks=args.clicks,
+    )
+    return outcome.model_dump(mode="json")
+
+
+async def _type_text(args: TypeTextArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    outcome: ActionOutcome = await desktop.type_text(text=args.text, submit=args.submit)
+    result = outcome.model_dump(mode="json")
+    # Never echo typed text back into the transcript wholesale.
+    result["chars_typed"] = len(args.text)
+    return result
+
+
+async def _press_keys(args: PressKeysArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    outcome: ActionOutcome = await desktop.press_keys(keys=args.keys)
+    return outcome.model_dump(mode="json")
+
+
+async def _scroll(args: ScrollArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    outcome: ActionOutcome = await desktop.scroll(
+        direction=args.direction, amount=args.amount, x=args.x, y=args.y
+    )
+    return outcome.model_dump(mode="json")
+
+
+async def _drag(args: DragArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    outcome: ActionOutcome = await desktop.drag(
+        from_x=args.from_x,
+        from_y=args.from_y,
+        to_x=args.to_x,
+        to_y=args.to_y,
+        duration_s=args.duration_s,
+    )
+    return outcome.model_dump(mode="json")
+
+
+async def _wait(args: WaitArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    await desktop.wait(args.seconds)
+    return {"waited_s": args.seconds}
+
+
+async def _virtual_desktop(args: VirtualDesktopArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    info = await desktop.switch_virtual_desktop(index=args.index, direction=args.direction)
+    return info.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------------------
+# Browser handlers
+# ---------------------------------------------------------------------------
+
+
+def _page_payload(page: BrowserPageInfo, *, include_aria: bool = True) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "url": page.url,
+        "title": page.title,
+        "tab_index": page.tab_index,
+        "truncated": page.truncated,
+        "element_count": page.element_count,
+    }
+    if include_aria:
+        payload["aria"] = page.aria
+    return payload
+
+
+async def _browser_open(args: BrowserOpenArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    page: BrowserPageInfo = await browser.open(args.url, new_tab=args.new_tab)
+    return _page_payload(page)
+
+
+async def _browser_snapshot(args: BrowserSnapshotArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    page: BrowserPageInfo = await browser.snapshot(max_chars=args.max_chars)
+    return _page_payload(page)
+
+
+async def _browser_click(args: BrowserClickArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    outcome: ActionOutcome = await browser.click(
+        target=args.target, target_kind=args.target_kind.value, button=args.button
+    )
+    return outcome.model_dump(mode="json")
+
+
+async def _browser_type(args: BrowserTypeArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    outcome: ActionOutcome = await browser.type_text(
+        text=args.text, target=args.target, submit=args.submit
+    )
+    result = outcome.model_dump(mode="json")
+    result["chars_typed"] = len(args.text)
+    return result
+
+
+async def _browser_press_key(args: BrowserPressKeyArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    outcome: ActionOutcome = await browser.press_key(key=args.key)
+    return outcome.model_dump(mode="json")
+
+
+async def _browser_scroll(args: BrowserScrollArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    outcome: ActionOutcome = await browser.scroll(direction=args.direction, amount=args.amount)
+    return outcome.model_dump(mode="json")
+
+
+async def _browser_navigate(args: BrowserNavigateArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    page: BrowserPageInfo = await browser.navigate(args.action, hard=args.hard)
+    return _page_payload(page)
+
+
+async def _browser_list_tabs(_: _Args, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    tabs = await browser.list_tabs()
+    return {
+        "count": len(tabs),
+        "tabs": [tab.model_dump(mode="json") for tab in tabs],
+    }
+
+
+async def _browser_switch_tab(args: SwitchTabArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    page: BrowserPageInfo = await browser.switch_tab(
+        index=args.index, title_contains=args.title_contains, url_contains=args.url_contains
+    )
+    return _page_payload(page)
+
+
+async def _browser_close_tab(args: CloseTabArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    tabs = await browser.close_tab(index=args.index)
+    return {"remaining": len(tabs), "tabs": [tab.model_dump(mode="json") for tab in tabs]}
+
+
+async def _browser_screenshot(_: _Args, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    capture: ScreenCapture = await browser.screenshot()
+    _emit_screenshot(ctx, capture)
+    payload = capture.public_dict()
+    payload["attached"] = ctx.on_screenshot is not None
+    return payload
+
+
+async def _browser_eval_js(args: EvalJsArgs, ctx: ToolContext) -> dict[str, Any]:
+    browser = _browser(ctx)
+    return {"result": _jsonable(await browser.eval_js(args.script))}
+
+
+async def _task_complete(args: TaskCompleteArgs, ctx: ToolContext) -> dict[str, Any]:
+    return {"summary": args.summary, "success": args.success}
+
+
+# ---------------------------------------------------------------------------
+# Catalogue
+# ---------------------------------------------------------------------------
+
+
+def desktop_tools() -> list[Tool]:
+    return [
+        Tool(
+            name="desktop_screenshot",
+            description=(
+                "Capture the screen (or a region). Use when text/UI-tree information is "
+                "insufficient, e.g. canvas apps, image content or layout problems."
+            ),
+            args_model=ScreenshotArgs,
+            handler=_screenshot,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+            tags=frozenset({"perception"}),
+        ),
+        Tool(
+            name="desktop_list_windows",
+            description="List visible top-level windows with handles, titles and foreground state.",
+            args_model=ListWindowsArgs,
+            handler=_list_windows,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_focus_window",
+            description="Bring a window to the foreground (acts like clicking its taskbar entry).",
+            args_model=WindowSelector,
+            handler=_focus_window,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_close_window",
+            description=(
+                "Close a window. Unsaved changes may be lost; only use when the user asked "
+                "to close the application."
+            ),
+            args_model=WindowSelector,
+            handler=_close_window,
+            risk=RiskLevel.DESTRUCTIVE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_ui_tree",
+            description=(
+                "Read the accessibility tree of a window (roles, names, values, element ids). "
+                "Prefer this over screenshots for native applications; Chrome page content is "
+                "not exposed here, use browser_snapshot instead."
+            ),
+            args_model=UiTreeArgs,
+            handler=_ui_tree,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_click",
+            description=(
+                "Click a UI element by element_id from desktop_ui_tree, or at screen coordinates."
+            ),
+            args_model=ClickArgs,
+            handler=_click,
+            risk=RiskLevel.CAUTION,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_type_text",
+            description=(
+                "Type text into the focused control (Unicode safe). Optionally press Enter."
+            ),
+            args_model=TypeTextArgs,
+            handler=_type_text,
+            risk=RiskLevel.CAUTION,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_press_keys",
+            description="Press a key or key combination in the focused window.",
+            args_model=PressKeysArgs,
+            handler=_press_keys,
+            risk=RiskLevel.CAUTION,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_scroll",
+            description="Scroll the focused window at the cursor position.",
+            args_model=ScrollArgs,
+            handler=_scroll,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_drag",
+            description=(
+                "Drag from one screen point to another (sliders, selection, drag and drop)."
+            ),
+            args_model=DragArgs,
+            handler=_drag,
+            risk=RiskLevel.CAUTION,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_wait",
+            description="Pause briefly to let the UI settle before the next observation.",
+            args_model=WaitArgs,
+            handler=_wait,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_switch_virtual_desktop",
+            description="Switch to a virtual desktop by index or move one desktop left/right.",
+            args_model=VirtualDesktopArgs,
+            handler=_virtual_desktop,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+    ]
+
+
+def browser_tools(*, allow_js: bool = False) -> list[Tool]:
+    tools = [
+        Tool(
+            name="browser_open",
+            description="Open a URL in the connected Chrome (current tab, or a new tab).",
+            args_model=BrowserOpenArgs,
+            handler=_browser_open,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_snapshot",
+            description=(
+                "Read the current tab as an accessibility (ARIA) snapshot with URL and title. "
+                "Elements carry [ref=eN] markers that browser_click accepts with "
+                "target_kind='ref'. Call this after every navigation or click."
+            ),
+            args_model=BrowserSnapshotArgs,
+            handler=_browser_snapshot,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_click",
+            description=(
+                "Click an element by ref from browser_snapshot, visible text, 'role:name', "
+                "label, placeholder or CSS selector."
+            ),
+            args_model=BrowserClickArgs,
+            handler=_browser_click,
+            risk=RiskLevel.CAUTION,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_type_text",
+            description="Type text into a page element, or into the focused element.",
+            args_model=BrowserTypeArgs,
+            handler=_browser_type,
+            risk=RiskLevel.CAUTION,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_press_key",
+            description="Press a key inside the page (Enter, Escape, Tab, Control+L, ...).",
+            args_model=BrowserPressKeyArgs,
+            handler=_browser_press_key,
+            risk=RiskLevel.CAUTION,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_scroll",
+            description="Scroll the page.",
+            args_model=BrowserScrollArgs,
+            handler=_browser_scroll,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_navigate",
+            description="Go back, forward or reload the current tab.",
+            args_model=BrowserNavigateArgs,
+            handler=_browser_navigate,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_list_tabs",
+            description="List open Chrome tabs with indexes, titles and URLs.",
+            args_model=_Args,
+            handler=_browser_list_tabs,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_switch_tab",
+            description="Activate a tab by index, title substring or URL substring.",
+            args_model=SwitchTabArgs,
+            handler=_browser_switch_tab,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_close_tab",
+            description="Close a tab. Destructive: the page and its unsaved form state are lost.",
+            args_model=CloseTabArgs,
+            handler=_browser_close_tab,
+            risk=RiskLevel.DESTRUCTIVE,
+            requires="browser",
+        ),
+        Tool(
+            name="browser_screenshot",
+            description=(
+                "Screenshot the current tab's viewport (for canvas or visual verification)."
+            ),
+            args_model=_Args,
+            handler=_browser_screenshot,
+            risk=RiskLevel.SAFE,
+            requires="browser",
+        ),
+    ]
+    if allow_js:
+        tools.append(
+            Tool(
+                name="browser_eval_js",
+                description=(
+                    "Evaluate JavaScript in the page and return the result. Only available when "
+                    "BROWSER_ALLOW_JS_EVAL=true; prefer DOM tools when possible."
+                ),
+                args_model=EvalJsArgs,
+                handler=_browser_eval_js,
+                risk=RiskLevel.CAUTION,
+                requires="browser",
+            )
+        )
+    return tools
+
+
+def control_tools() -> list[Tool]:
+    return [
+        Tool(
+            name="task_complete",
+            description=(
+                "Declare the task finished. Provide a short summary with concrete evidence. "
+                "Call this exactly once when the objective is achieved or proven impossible."
+            ),
+            args_model=TaskCompleteArgs,
+            handler=_task_complete,
+            risk=RiskLevel.SAFE,
+            terminal=True,
+        )
+    ]
+
+
+def build_default_registry(settings: Settings) -> ToolRegistry:
+    registry = ToolRegistry(default_timeout_s=settings.tool_timeout_s)
+    registry.register_all(desktop_tools())
+    registry.register_all(browser_tools(allow_js=settings.browser_allow_js_eval))
+    registry.register_all(control_tools())
+    return registry
+
+
+__all__ = [
+    "ScreenshotArgs",
+    "TaskCompleteArgs",
+    "browser_tools",
+    "build_default_registry",
+    "control_tools",
+    "desktop_tools",
+]

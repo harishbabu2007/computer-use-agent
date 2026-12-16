@@ -1,0 +1,377 @@
+# Local Computer-Use Agent
+
+A CLI-first autonomous agent that runs on **your** Windows 11 machine. It sees
+the real desktop through Windows UI Automation and screenshots, and it controls
+the real Google Chrome you already use — your profile, your tabs, your logins.
+It does not ship a hidden browser and it never runs Playwright's bundled
+Chromium.
+
+- **Two providers only**: FreeLLMAPI (OpenAI-compatible gateway) and Google
+  Gemini, behind one provider-independent interface with capability-aware
+  fallback.
+- **Real execution**: pywinauto/UIA + pyautogui for the desktop, Playwright
+  attached to real Chrome for the web.
+- **Typed tools**: the model can only call registered tools. There is no shell,
+  Python or file-system tool in v1.
+- **Persistent sessions**: SQLite stores conversations, messages, tool
+  executions, model usage and rolling summaries.
+- **Safety first**: destructive actions require confirmation, an emergency
+  hotkey stops the agent globally, and every log line is secret-redacted.
+
+---
+
+## Requirements
+
+| Component | Requirement |
+| --- | --- |
+| OS | Windows 11, interactive desktop session (no admin rights needed) |
+| Python | 3.12 |
+| Package manager | [`uv`](https://docs.astral.sh/uv/) — no Conda, no global packages |
+| Browser | Google Chrome (stable) already installed |
+| Accounts | FreeLLMAPI router key and a Google AI Studio (Gemini) key |
+
+The project creates a local `.venv`; `uv.lock` is committed for reproducible
+installs.
+
+---
+
+## Quick start
+
+```powershell
+# 1. Install dependencies into the project-local .venv
+uv sync --all-groups
+
+# 2. Configure secrets
+copy .env.example .env
+notepad .env          # fill in FREELLMAPI_* and GEMINI_API_KEY
+
+# 3. Verify the machine, Chrome and the config
+uv run computer-use-agent doctor
+
+# 4. Start the interactive shell
+uv run computer-use-agent
+```
+
+`uv run python main.py` is equivalent to the console script.
+
+The first launch creates `data/agent.db`, `data/screenshots/` and `logs/`.
+Screenshots older than `SCREENSHOT_RETENTION_HOURS` are purged at startup, and
+the directory is capped at 200 MB.
+
+---
+
+## Chrome setup
+
+The agent always drives **real Google Chrome**. Three connection modes exist;
+extension mode is the default and the only one that sees your normal sessions.
+
+### 1. Extension mode (recommended)
+
+1. Install the **Playwright Extension** from the Chrome Web Store:
+   <https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm>
+2. Install it **in the profile you actually use**. Check `chrome://extensions`
+   while that profile is active, or look at the profile menu in Chrome.
+3. Put the profile *directory* name in `.env`:
+   ```dotenv
+   CHROME_CONNECTION_MODE=extension
+   CHROME_PROFILE_DIR=Default      # or Profile 1, Profile 3, ...
+   ```
+   `uv run computer-use-agent doctor` lists the profiles it found. The display
+   name in Chrome ("Work", "Harish") is not the directory name.
+4. Keep Chrome running, then start the agent. The first connection opens a
+   Playwright "connect" tab in that profile. Select the tabs to share and
+   approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S` (default 120 s).
+5. Optional: open the extension's options → **Manage clients**, generate a
+   token, and set `PLAYWRIGHT_EXTENSION_TOKEN`. With a token, connections no
+   longer require the approval page. Treat it as a secret.
+
+Disconnecting only stops Playwright. The agent never closes your browser, and
+shared tabs stay open (`close-tabs-on-disconnect=false`).
+
+### 2. CDP mode
+
+Start Chrome yourself with a debugging endpoint:
+
+```powershell
+chrome.exe --remote-debugging-port=9222 --user-data-dir="C:\chrome-cdp-profile"
+```
+
+Then set `CHROME_CONNECTION_MODE=cdp` and `CHROME_CDP_URL=http://127.0.0.1:9222`.
+Recent Chrome versions refuse `--remote-debugging-port` on the default profile,
+so use a separate user-data directory. That profile will not have your everyday
+logins.
+
+### 3. Launch mode (last resort)
+
+```dotenv
+CHROME_CONNECTION_MODE=launch
+CHROME_AUTOMATION_PROFILE_DIR=./data/chrome-profile
+```
+
+The agent launches the real `chrome.exe` with a dedicated automation profile.
+Useful for testing, but it has no personal cookies or sessions. The agent owns
+and closes this profile when it exits.
+
+The fallback order is always `extension → cdp → launch`, starting from whichever
+mode you configured.
+
+---
+
+## Using the CLI
+
+### Interactive shell
+
+```text
+you › open Gmail and archive every newsletter from this week
+```
+
+While a task runs, model text streams live, each tool call is printed with its
+risk level, and confirmations appear as `[y/N]` prompts. Reasoning is never
+printed; only the model's user-facing text and tool activity are shown.
+
+Slash commands:
+
+| Command | Action |
+| --- | --- |
+| `/new [title]` | start a new conversation |
+| `/sessions` | list conversations with ids and age |
+| `/switch <id\|#>` | switch by id prefix or list number |
+| `/rename <title>` | rename the current conversation |
+| `/history [n]` | show the last `n` messages (default 20) |
+| `/clear` | delete all messages in this conversation (confirmed) |
+| `/delete [id\|#]` | delete this or another conversation (confirmed) |
+| `/stop` | explains how to interrupt a running task |
+| `/help` | command list |
+| `/exit` | quit (Ctrl+D also works) |
+
+### One-shot tasks
+
+```powershell
+uv run computer-use-agent run "Open https://example.com and report the main heading"
+```
+
+The exit code is `0` only when the agent reports success. This is convenient for
+scheduled jobs and scripts.
+
+### Diagnostics
+
+```powershell
+uv run computer-use-agent doctor
+uv run computer-use-agent doctor --online   # also probes both providers
+uv run computer-use-agent sessions
+```
+
+`doctor` checks Python, Windows, directory permissions, SQLite, provider config,
+UIA/pyautogui, monitors, virtual desktops, Chrome, and whether the Playwright
+Extension is installed in the configured profile.
+
+---
+
+## Safety
+
+| Setting | Behaviour |
+| --- | --- |
+| `SAFETY_MODE=risky_only` *(default)* | Read-only tools run freely; caution and destructive tools ask for confirmation. |
+| `SAFETY_MODE=always` | Every tool call asks for confirmation. |
+| `SAFETY_MODE=never` | Never prompt; risky tools are **refused** rather than auto-approved. |
+| `DRY_RUN=true` | Risky tools are refused; safe tools still run. Useful for demos. |
+
+- **Ctrl+C** during a task requests a safe stop; the agent finishes the current
+  step, records the outcome and returns to the prompt.
+- **`ctrl+alt+shift+q`** is a global emergency stop. It sets the same
+  cancellation flag from any application. Configure it with `EMERGENCY_HOTKEY`.
+- The agent runs with your normal user privileges. It does not request
+  administrator elevation.
+- Closing windows or tabs is marked destructive and always needs confirmation
+  unless you explicitly change the safety mode.
+- Model text is rendered as plain text, so page content cannot inject Rich
+  markup or terminal escapes.
+- API keys and the extension token are redacted from console and JSONL logs.
+- JavaScript evaluation in the page is disabled unless you set
+  `BROWSER_ALLOW_JS_EVAL=true`; even then it remains a confirmed, gated tool.
+
+---
+
+## Vision modes
+
+| `VISION_MODE` | Behaviour |
+| --- | --- |
+| `off` | No screenshots are captured or sent. UIA/DOM text only. |
+| `on_demand` *(default)* | Screenshots only when a tool or the user explicitly asks. |
+| `every_step` | Capture after observations and non-read-only actions. |
+
+Screenshots are downscaled to `SCREENSHOT_MAX_EDGE` and stored as JPEG. The
+observation text tells the model how to map image coordinates back to original
+screen pixels, so clicks remain accurate after resizing. Images are only sent to
+providers that advertise vision support.
+
+---
+
+## Sessions and memory
+
+- Each conversation has a stable 8-character id and a title auto-derived from
+  the first user message.
+- Messages, model calls and tool executions are stored per session and task.
+  Tool deduplication keys on `(session, task, tool_call_id)`, so a retried model
+  turn cannot repeat an action that already ran.
+- Only user messages and the final assistant message are persisted as
+  conversation history. Intermediate tool chatter stays in the task's working
+  context, keeping future tasks clean.
+- When the context grows, older messages are summarised (provider-neutral,
+  reliable task class) and injected into the system prompt. If summarisation
+  fails, the agent falls back to deterministic truncation rather than failing
+  the task.
+- The context budget is controlled by `CONTEXT_BUDGET_TOKENS` and
+  `CONTEXT_KEEP_RECENT_MESSAGES`.
+
+---
+
+## Configuration
+
+Everything lives in `.env`; `.env.example` documents every key and `.env` is
+git-ignored. Settings are validated at startup, and the error message lists
+exactly which variables are missing.
+
+Key groups:
+
+| Group | Variables |
+| --- | --- |
+| FreeLLMAPI | `FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `FREELLMAPI_MODEL`, `FREELLMAPI_TIMEOUT_S` |
+| Gemini | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` |
+| Chrome | `CHROME_CONNECTION_MODE`, `CHROME_PROFILE_DIR`, `CHROME_EXECUTABLE_PATH`, `CHROME_USER_DATA_DIR`, `CHROME_CDP_URL`, `CHROME_AUTOMATION_PROFILE_DIR`, `PLAYWRIGHT_EXTENSION_TOKEN`, `CHROME_CONNECT_TIMEOUT_S` |
+| Budgets | `AGENT_MAX_ITERATIONS`, `AGENT_MAX_ACTIONS`, `AGENT_MAX_BATCH_ACTIONS`, `AGENT_MAX_RECOVERY_ATTEMPTS`, `AGENT_MAX_TASK_SECONDS`, `MODEL_REQUEST_TIMEOUT_S`, `MODEL_TEMPERATURE`, `TOOL_TIMEOUT_S` |
+| Perception | `VISION_MODE`, `SCREENSHOT_MAX_EDGE`, `SCREENSHOT_JPEG_QUALITY`, `UI_TREE_MAX_NODES`, `UI_TREE_MAX_DEPTH`, `UI_NAME_MAX_CHARS`, `OCR_ENABLED`, `BROWSER_ALLOW_JS_EVAL` |
+| Memory | `DB_PATH`, `CONTEXT_BUDGET_TOKENS`, `CONTEXT_KEEP_RECENT_MESSAGES`, `SCREENSHOT_RETENTION_HOURS` |
+| Safety/logging | `SAFETY_MODE`, `DRY_RUN`, `EMERGENCY_HOTKEY`, `LOG_LEVEL`, `LOG_DIR` |
+
+`ROUTING_POLICY` accepts a JSON override of the task-type → provider order, for
+example `{"vision":["gemini","freellmapi"]}`. Per-task FreeLLMAPI model suffixes
+(`auto:fast`, `auto:smart`, `auto:reliable`) are applied automatically.
+
+---
+
+## Testing
+
+```powershell
+uv run pytest                        # unit tests (default; no real desktop/browser)
+uv run pytest -m desktop             # opt-in: real UIA, screenshots, windows
+uv run pytest -m browser             # opt-in: real Chrome (extension approval)
+uv run pytest -m integration         # opt-in: live FreeLLMAPI + Gemini calls
+uv run pytest -m e2e                 # opt-in: real end-to-end agent demos
+uv run ruff check .                  # lint
+uv run ruff format --check .         # formatting
+```
+
+The default run excludes every marker that can touch the desktop, Chrome or the
+network. Live provider tests require a valid `.env` and spend a small amount of
+quota. Browser tests may open a Chrome window and wait for tab approval.
+
+Test layout:
+
+```
+tests/unit/          pure logic with fake backends and a scripted router
+tests/integration/   real desktop, Chrome and providers (opt-in markers)
+tests/e2e/           full agent demos (opt-in)
+```
+
+---
+
+## Architecture
+
+```
+cli/            Typer commands, prompt_toolkit shell, Rich renderer, wiring
+  app.py          entrypoint and subcommands
+  interface.py    background event loop, event queue, confirmations
+  commands.py     slash commands
+  runtime.py      composition root
+  render.py       streaming/tool/session rendering
+  maintenance.py  screenshot retention
+  hotkey.py       global emergency stop
+  doctor.py       diagnostics
+
+agent/          orchestration only (no SDK or Win32 imports)
+  orchestrator.py bounded observe → model → tools → verify loop
+  prompts.py      system prompt and session summary injection
+  hooks.py        UI/persistence callbacks
+
+models/         provider-neutral IR + two adapters + router
+  schemas.py      ModelRequest/Response, parts, tool calls
+  base.py         capability gates, error taxonomy, health
+  freellmapi.py   OpenAI-compatible gateway adapter
+  gemini.py       google-genai adapter
+  router.py       capability-aware selection, fallback, cooldown, usage
+  factory.py      the only module that constructs SDK clients
+
+tools/          typed registry, safety gate, catalogue
+  registry.py     validation, timeouts, dedupe, structured errors, recording
+  agent_tools.py  desktop/browser/control tool definitions
+  safety.py       confirmation policy and dry-run handling
+
+computer/       execution backends
+  desktop/        COM worker, UIA tree, mouse/keyboard, screenshots, VD
+  browser/        real-Chrome controller, ARIA snapshots, locators
+  chrome_detect.py installation/profile/extension discovery
+  types.py        shared DTOs and backend error taxonomy
+
+perception/     read-only observation formatting + vision policy
+memory/         SQLite migrations, sessions, messages, context, summaries
+config/         validated settings, defaults, routing policy
+logsetup/       redaction, Rich + JSONL logging
+```
+
+Dependency direction is one-way: `cli → agent → models/tools/memory/perception →
+computer/config`. The orchestrator never imports a provider SDK or a Windows
+module; the tool registry never imports the orchestrator.
+
+---
+
+## Troubleshooting
+
+**`Configuration is invalid`** — run the command it prints. At minimum set
+`FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY` and `GEMINI_API_KEY` in `.env`.
+
+**Extension not detected** — install it in the exact profile named by
+`CHROME_PROFILE_DIR`. `doctor` prints the profiles found and whether the
+extension is present. Chrome must be running for extension mode.
+
+**Connection hangs on the approval page** — approve the tab selection in Chrome
+within `CHROME_CONNECT_TIMEOUT_S`, or create an extension token and set
+`PLAYWRIGHT_EXTENSION_TOKEN`.
+
+**`No Windows console found`** — run from Windows Terminal, PowerShell or
+`cmd.exe`, not from a redirected/non-interactive process.
+
+**Chrome's UI tree only shows a few frame buttons** — expected. Chrome renders
+page content outside UIA; use the `browser_*` tools for web pages.
+
+**Clicks land in the wrong place** — check `VISION_MODE` and the scale hint in
+the observation. Prefer element ids / snapshot refs over raw coordinates.
+
+**Provider errors / fallback churn** — `doctor --online` probes both providers.
+Repeated failures put a provider on a short cooldown; the router then uses the
+other provider.
+
+**A task keeps asking for confirmation** — that is the safety gate. Use
+`SAFETY_MODE=always` for maximum prompting, or `never` for unattended runs where
+risky actions should be refused outright.
+
+---
+
+## Limitations
+
+- Windows 11 only; the desktop backend relies on Win32, UIA and pyautogui.
+- One task runs at a time per shell. Sessions are isolated in storage, not
+  concurrent execution.
+- Logins, CAPTCHAs, MFA prompts and payment details still require a human. The
+  agent will not invent credentials.
+- OCR is optional (`uv sync --extra ocr` on Windows) and off by default.
+- The model can still misjudge a page. Confirmation prompts, dry-run mode and
+  the emergency hotkey are the guardrails; review risky steps.
+- Real-provider tests and extension mode need accounts, keys and the Chrome
+  extension; they are intentionally opt-in.
+
+---
+
+## License
+
+Private project. Do not commit `.env`, tokens or screenshots.

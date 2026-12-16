@@ -1,0 +1,456 @@
+"""Tool registry: schemas, validation, risk gating, timeouts, dedupe, recording."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from computer.types import (
+    ActionOutcome,
+    BackendError,
+    BackendErrorKind,
+    BrowserPageInfo,
+    BrowserTabInfo,
+    ScreenCapture,
+    WindowInfo,
+)
+from config.settings import SafetyMode
+from tests.conftest import make_settings
+from tools.agent_tools import TaskCompleteArgs, build_default_registry
+from tools.registry import Tool, ToolRegistry
+from tools.safety import SafetyGate, summarize_arguments
+from tools.schemas import RiskLevel, ToolContext, ToolErrorKind
+
+
+class FakeDesktop:
+    ready = True
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.click_error: BackendError | None = None
+
+    async def capture_screen(self, *, region=None) -> ScreenCapture:
+        self.calls.append(("capture_screen", {"region": region}))
+        return ScreenCapture(width=100, height=50, bytes=12, base64_jpeg="abc")
+
+    async def click(self, **kwargs) -> ActionOutcome:
+        self.calls.append(("click", kwargs))
+        if self.click_error is not None:
+            raise self.click_error
+        return ActionOutcome(detail="clicked")
+
+    async def list_windows(self, *, include_minimized: bool = True) -> list[WindowInfo]:
+        self.calls.append(("list_windows", {"include_minimized": include_minimized}))
+        return [WindowInfo(handle=1, title="Notepad", is_foreground=True)]
+
+
+class FakeBrowser:
+    ready = True
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def open(self, url: str, *, new_tab: bool = False) -> BrowserPageInfo:
+        self.calls.append("open")
+        return BrowserPageInfo(url=url, title="Example", tab_index=0)
+
+    async def list_tabs(self) -> list[BrowserTabInfo]:
+        self.calls.append("list_tabs")
+        return [BrowserTabInfo(index=0, url="https://example.com", title="Example", active=True)]
+
+
+class FakeRecorder:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.executed: set[tuple[str, str, str]] = set()
+
+    def was_tool_executed(self, session_id: str, task_id: str, tool_call_id: str) -> bool:
+        return (session_id, task_id, tool_call_id) in self.executed
+
+    def record_tool_execution(self, **kwargs: Any) -> bool:
+        key = (kwargs["session_id"], kwargs["task_id"], kwargs["tool_call_id"])
+        if key in self.executed:
+            return False
+        self.executed.add(key)
+        self.rows.append(kwargs)
+        return True
+
+
+def ctx(settings, **overrides: Any) -> ToolContext:
+    values: dict[str, Any] = {
+        "session_id": "s1",
+        "task_id": "t1",
+        "settings": settings,
+        "desktop": FakeDesktop(),
+        "browser": FakeBrowser(),
+    }
+    values.update(overrides)
+    return ToolContext(**values)
+
+
+def approve() -> Any:
+    async def _confirm(prompt: str) -> bool:
+        return True
+
+    return _confirm
+
+
+def decline() -> Any:
+    async def _confirm(prompt: str) -> bool:
+        return False
+
+    return _confirm
+
+
+# ---------------------------------------------------------------------------
+# Catalogue / schemas
+# ---------------------------------------------------------------------------
+
+
+def test_catalogue_contains_core_tools_and_sanitised_schemas(tmp_path):
+    registry = build_default_registry(make_settings(tmp_path))
+    names = set(registry.names())
+    assert {
+        "desktop_screenshot",
+        "desktop_click",
+        "desktop_ui_tree",
+        "browser_open",
+        "browser_snapshot",
+        "browser_click",
+        "task_complete",
+    } <= names
+    assert "browser_eval_js" not in names  # disabled by default
+
+    for schema in registry.schemas():
+        assert "$defs" not in str(schema.parameters)
+        assert schema.parameters.get("type") == "object"
+        assert schema.description
+
+
+def test_js_tool_only_registered_when_allowed(tmp_path):
+    settings = make_settings(tmp_path, browser_allow_js_eval=True)
+    assert "browser_eval_js" in build_default_registry(settings)
+
+
+def test_registry_rejects_duplicate_registration():
+    registry = ToolRegistry()
+    tool = Tool(
+        name="x",
+        description="d",
+        args_model=TaskCompleteArgs,
+        handler=lambda *_: None,
+    )
+    registry.register(tool)
+    with pytest.raises(ValueError, match="already registered"):
+        registry.register(tool)
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+async def test_invalid_arguments_are_structured(tmp_path):
+    registry = build_default_registry(make_settings(tmp_path))
+    result = await registry.execute(
+        tool_call_id="c1", name="desktop_click", arguments={}, ctx=ctx(make_settings(tmp_path))
+    )
+    assert result.ok is False
+    assert result.error.kind is ToolErrorKind.INVALID_ARGUMENTS
+    assert result.error.detail["fields"]
+    assert "element_id" in str(result.error.detail)
+
+
+async def test_unknown_tool_is_not_found(tmp_path):
+    registry = build_default_registry(make_settings(tmp_path))
+    result = await registry.execute(
+        tool_call_id="c1", name="launch_missiles", arguments={}, ctx=ctx(make_settings(tmp_path))
+    )
+    assert result.error.kind is ToolErrorKind.NOT_FOUND
+
+
+async def test_extra_arguments_are_rejected(tmp_path):
+    registry = build_default_registry(make_settings(tmp_path))
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_screenshot",
+        arguments={"region": None, "sneaky": True},
+        ctx=ctx(make_settings(tmp_path)),
+    )
+    assert result.error.kind is ToolErrorKind.INVALID_ARGUMENTS
+
+
+# ---------------------------------------------------------------------------
+# Risk gating
+# ---------------------------------------------------------------------------
+
+
+async def test_confirmed_caution_tool_runs_once(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+    recorder = FakeRecorder()
+    context = ctx(settings, desktop=desktop, recorder=recorder, confirm=approve())
+    registry = build_default_registry(settings)
+
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_click",
+        arguments={"x": 10, "y": 20},
+        ctx=context,
+    )
+    assert result.ok
+    assert desktop.calls[0][0] == "click"
+    assert rec_status(recorder) == ["ok"]
+
+    replay = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_click",
+        arguments={"x": 10, "y": 20},
+        ctx=context,
+    )
+    assert replay.ok and replay.deduplicated
+    assert sum(1 for name, _ in desktop.calls if name == "click") == 1
+
+
+def rec_status(recorder: FakeRecorder) -> list[str]:
+    return [row["status"] for row in recorder.rows]
+
+
+async def test_declined_confirmation_is_denied_and_not_executed(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+    recorder = FakeRecorder()
+    registry = build_default_registry(settings)
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_click",
+        arguments={"element_id": "e1"},
+        ctx=ctx(settings, desktop=desktop, recorder=recorder, confirm=decline()),
+    )
+    assert result.error.kind is ToolErrorKind.DENIED
+    assert "declined" in result.error.message
+    assert desktop.calls == []
+    assert rec_status(recorder) == ["denied"]
+
+
+async def test_safety_mode_never_blocks_risky_but_allows_reads(tmp_path):
+    settings = make_settings(tmp_path, safety_mode=SafetyMode.NEVER)
+    desktop = FakeDesktop()
+    registry = build_default_registry(settings)
+    context = ctx(settings, desktop=desktop)
+
+    read = await registry.execute(
+        tool_call_id="c1", name="desktop_list_windows", arguments={}, ctx=context
+    )
+    assert read.ok
+
+    write = await registry.execute(
+        tool_call_id="c2", name="desktop_click", arguments={"x": 1, "y": 2}, ctx=context
+    )
+    assert write.error.kind is ToolErrorKind.DENIED
+    assert "SAFETY_MODE=never" in write.error.message
+
+
+async def test_dry_run_blocks_writes_but_allows_screenshots(tmp_path):
+    settings = make_settings(tmp_path, dry_run=True)
+    desktop = FakeDesktop()
+    registry = build_default_registry(settings)
+    context = ctx(settings, desktop=desktop, confirm=approve())
+
+    shot = await registry.execute(
+        tool_call_id="c1", name="desktop_screenshot", arguments={}, ctx=context
+    )
+    assert shot.ok
+
+    click = await registry.execute(
+        tool_call_id="c2", name="desktop_click", arguments={"x": 1, "y": 2}, ctx=context
+    )
+    assert click.error.kind is ToolErrorKind.DENIED
+    assert "DRY_RUN" in click.error.message
+    assert not any(name == "click" for name, _ in desktop.calls)
+
+
+async def test_always_mode_confirms_reads_and_denies_without_channel(tmp_path):
+    settings = make_settings(tmp_path, safety_mode=SafetyMode.ALWAYS)
+    registry = build_default_registry(settings)
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_screenshot",
+        arguments={},
+        ctx=ctx(settings),
+    )
+    assert result.error.kind is ToolErrorKind.DENIED
+    assert "confirmation" in result.error.message.lower()
+
+
+async def test_missing_backend_is_unavailable(tmp_path):
+    settings = make_settings(tmp_path)
+    registry = build_default_registry(settings)
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="browser_snapshot",
+        arguments={},
+        ctx=ctx(settings, browser=None),
+    )
+    assert result.error.kind is ToolErrorKind.UNAVAILABLE
+
+
+# ---------------------------------------------------------------------------
+# Execution semantics
+# ---------------------------------------------------------------------------
+
+
+async def test_backend_error_kind_is_mapped(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+    desktop.click_error = BackendError(BackendErrorKind.NOT_FOUND, "element disappeared")
+    registry = build_default_registry(settings)
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_click",
+        arguments={"element_id": "e9"},
+        ctx=ctx(settings, desktop=desktop, confirm=approve()),
+    )
+    assert result.error.kind is ToolErrorKind.NOT_FOUND
+    assert "element disappeared" in result.error.message
+
+
+async def test_timeout_is_structured(tmp_path):
+    settings = make_settings(tmp_path)
+
+    async def slow(_args, _ctx) -> dict[str, Any]:
+        await asyncio.sleep(5)
+        return {}
+
+    registry = ToolRegistry(default_timeout_s=1)
+    registry.register(
+        Tool(
+            name="slow_tool",
+            description="slow",
+            args_model=TaskCompleteArgs,
+            handler=slow,
+            timeout_s=0.05,
+        )
+    )
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="slow_tool",
+        arguments={"summary": "wait"},
+        ctx=ctx(settings),
+    )
+    assert result.error.kind is ToolErrorKind.TIMEOUT
+    assert result.error.retryable
+
+
+async def test_secrets_in_errors_are_redacted(tmp_path):
+    settings = make_settings(tmp_path)
+
+    async def leaky(_args, _ctx) -> dict[str, Any]:
+        raise RuntimeError("upstream said api_key=supersecretvalue123 failed")
+
+    registry = ToolRegistry()
+    registry.register(
+        Tool(
+            name="leaky",
+            description="leaky",
+            args_model=TaskCompleteArgs,
+            handler=leaky,
+        )
+    )
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="leaky",
+        arguments={"summary": "x"},
+        ctx=ctx(settings),
+    )
+    assert "supersecretvalue" not in result.error.message
+    assert "supersecretvalue" not in result.observation()
+
+
+async def test_task_complete_is_terminal(tmp_path):
+    registry = build_default_registry(make_settings(tmp_path))
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="task_complete",
+        arguments={"summary": "Opened Chrome and searched", "success": True},
+        ctx=ctx(make_settings(tmp_path)),
+    )
+    assert result.ok and result.terminal
+    assert result.data["summary"].startswith("Opened Chrome")
+
+
+async def test_screenshot_is_attached(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+    seen: list[ScreenCapture] = []
+    registry = build_default_registry(settings)
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_screenshot",
+        arguments={},
+        ctx=ctx(settings, desktop=desktop, on_screenshot=seen.append),
+    )
+    assert result.ok
+    assert seen and seen[0].width == 100
+    assert "base64" not in str(result.data)
+
+
+async def test_cancellation_blocks_execution(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+    registry = build_default_registry(settings)
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_click",
+        arguments={"x": 1, "y": 2},
+        ctx=ctx(settings, desktop=desktop, confirm=approve(), is_cancelled=lambda: True),
+    )
+    assert result.error.kind is ToolErrorKind.CANCELLED
+    assert desktop.calls == []
+
+
+async def test_result_observation_is_model_friendly(tmp_path):
+    registry = build_default_registry(make_settings(tmp_path))
+    result = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_list_windows",
+        arguments={},
+        ctx=ctx(make_settings(tmp_path)),
+    )
+    assert result.observation().startswith("OK desktop_list_windows:")
+    assert "Notepad" in result.observation()
+
+
+# ---------------------------------------------------------------------------
+# Safety helpers
+# ---------------------------------------------------------------------------
+
+
+def test_arguments_summary_masks_secrets():
+    summary = summarize_arguments(
+        {"text": "hello", "password": "hunter2hunter2", "url": "https://x.test/?token=abcdef123456"}
+    )
+    assert "hunter2hunter2" not in summary
+    assert "abcdef123456" not in summary
+    assert "***" in summary
+
+
+async def test_gate_denies_when_confirmation_raises():
+    gate = SafetyGate(SafetyMode.RISKY_ONLY, confirm=bad_confirm())
+    decision = await gate.check(
+        tool_name="desktop_click",
+        risk=RiskLevel.CAUTION,
+        description="click",
+        arguments={"x": 1, "y": 2},
+    )
+    assert decision.denied
+    assert "confirmation failed" in decision.reason
+
+
+def bad_confirm():
+    async def _confirm(_: str) -> bool:
+        raise RuntimeError("terminal gone")
+
+    return _confirm
