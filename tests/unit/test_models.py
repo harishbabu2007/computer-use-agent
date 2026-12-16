@@ -389,6 +389,27 @@ async def test_stream_with_no_capable_provider_raises_instead_of_empty(tmp_path)
             pass
 
 
+async def test_stream_error_keeps_retry_after_cooldown(tmp_path):
+    clock = Clock()
+    provider = FakeProvider(
+        "freellmapi",
+        stream_error=ProviderErrorInfo(
+            kind=ErrorKind.RATE_LIMIT.value, message="slow down", retry_after_s=42.0
+        ),
+    )
+    router = ModelRouter({"freellmapi": provider}, settings=_settings(tmp_path), clock=clock)
+    request = ModelRequest(
+        task_type=TaskType.ACTION_SELECTION,
+        messages=[ModelMessage.simple("user", "open classroom")],
+    )
+
+    with pytest.raises(AllProvidersFailed):
+        async for _ in router.stream(request):
+            pass
+
+    assert router.health()["freellmapi"].cooldown_until == clock.now + 42.0
+
+
 async def test_capability_rejection_does_not_cool_down(tmp_path):
     class Unsupported(FakeProvider):
         async def generate(self, request: ModelRequest) -> ModelResponse:

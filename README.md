@@ -485,6 +485,13 @@ FreeLLMAPI token quota is unrelated to these timeouts: the local gateway routes
 through free upstream models whose own keys can be rate-limited or slow, and
 its failover between upstreams sometimes takes longer than the client timeout.
 
+**Gemini says `429 RESOURCE_EXHAUSTED` / daily quota exceeded** — the Gemini
+free tier has a per-day request limit per model (for example 20 requests/day for
+`gemini-3.8-flash`). When that daily limit is detected, the agent immediately
+switches to `GEMINI_FALLBACK_MODEL` (`gemini-3.5-flash-lite` by default, which
+has its own quota) for the rest of the process instead of failing the task.
+Enable billing on the Google AI Studio project if you need higher limits.
+
 **Chrome uses the wrong profile or opens on another desktop** — when the task
 names a profile, the agent passes it to `browser_connect_profile`, which always
 opens a fresh `chrome.exe --profile-directory=<dir> --new-window about:blank`

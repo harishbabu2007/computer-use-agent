@@ -334,6 +334,7 @@ class ModelRouter:
                         info.message if info else "stream failed",
                         provider=name,
                         status=info.status if info else None,
+                        retry_after_s=info.retry_after_s if info else None,
                     )
                     break
                 if first_event and event.type == "text":

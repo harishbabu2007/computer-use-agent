@@ -11,6 +11,7 @@ import asyncio
 import base64
 import binascii
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -174,22 +175,35 @@ class GeminiProvider(BaseModelProvider):
             kwargs["response_schema"] = request.response_schema
         return types.GenerateContentConfig(**kwargs)
 
+    def _can_auto_fallback(self, request: ModelRequest) -> bool:
+        return not self._using_fallback and not request.meta.get("gemini_model")
+
     # --- generate ---------------------------------------------------------
     async def generate(self, request: ModelRequest) -> ModelResponse:
         started = time.perf_counter()
-        model = self.model_for(request)
-        try:
-            async with asyncio.timeout(max(5.0, request.timeout_s)):
-                response = await self._client.aio.models.generate_content(
-                    model=model,
-                    contents=self._to_contents(request.messages),
-                    config=self._build_config(request),
-                )
-        except Exception as exc:
-            raise self._classify(exc) from exc
+        for attempt in range(2):
+            model = self.model_for(request)
+            try:
+                async with asyncio.timeout(max(5.0, request.timeout_s)):
+                    response = await self._client.aio.models.generate_content(
+                        model=model,
+                        contents=self._to_contents(request.messages),
+                        config=self._build_config(request),
+                    )
+            except Exception as exc:
+                error = self._classify(exc)
+                if (
+                    attempt == 0
+                    and error.kind is ErrorKind.QUOTA_EXHAUSTED
+                    and self._can_auto_fallback(request)
+                ):
+                    self.use_fallback_model()
+                    continue
+                raise error from exc
 
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        return self._parse_response(response, model, latency_ms)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            return self._parse_response(response, model, latency_ms)
+        raise ProviderError(ErrorKind.QUOTA_EXHAUSTED, "Gemini quota exhausted", provider=self.name)
 
     def _parse_response(
         self, response: types.GenerateContentResponse, model: str, latency_ms: int
@@ -254,60 +268,76 @@ class GeminiProvider(BaseModelProvider):
 
     # --- streaming --------------------------------------------------------
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        model = self.model_for(request)
-        tool_calls: list[ToolCall] = []
-        finish_name = ""
-        try:
-            async with asyncio.timeout(max(5.0, request.timeout_s)):
-                stream = await self._client.aio.models.generate_content_stream(
-                    model=model,
-                    contents=self._to_contents(request.messages),
-                    config=self._build_config(request),
-                )
-            async for chunk in with_idle_timeout(
-                stream,
-                idle_timeout_s=self._stream_idle_timeout,
-                first_event_timeout_s=max(5.0, request.timeout_s),
-                provider=self.name,
-            ):
-                candidates = chunk.candidates or []
-                if candidates:
-                    candidate = candidates[0]
-                    raw_finish = getattr(candidate, "finish_reason", None)
-                    if raw_finish is not None:
-                        finish_name = getattr(raw_finish, "name", str(raw_finish))
-                    parts = (
-                        list(getattr(candidate.content, "parts", None) or [])
-                        if candidate.content
-                        else []
+        for attempt in range(2):
+            model = self.model_for(request)
+            tool_calls: list[ToolCall] = []
+            finish_name = ""
+            emitted = False
+            try:
+                async with asyncio.timeout(max(5.0, request.timeout_s)):
+                    stream = await self._client.aio.models.generate_content_stream(
+                        model=model,
+                        contents=self._to_contents(request.messages),
+                        config=self._build_config(request),
                     )
-                    for part in parts:
-                        if getattr(part, "text", None) and not getattr(part, "thought", False):
-                            yield StreamEvent(type="text", text=part.text)
-                        if getattr(part, "function_call", None):
-                            tool_calls.append(
-                                ToolCall(
-                                    id=f"gemini-{uuid.uuid4().hex[:12]}",
-                                    name=part.function_call.name or "",
-                                    arguments=dict(part.function_call.args or {}),
-                                    signature=_encode_signature(
-                                        getattr(part, "thought_signature", None)
-                                    ),
+                async for chunk in with_idle_timeout(
+                    stream,
+                    idle_timeout_s=self._stream_idle_timeout,
+                    first_event_timeout_s=max(5.0, request.timeout_s),
+                    provider=self.name,
+                ):
+                    candidates = chunk.candidates or []
+                    if candidates:
+                        candidate = candidates[0]
+                        raw_finish = getattr(candidate, "finish_reason", None)
+                        if raw_finish is not None:
+                            finish_name = getattr(raw_finish, "name", str(raw_finish))
+                        parts = (
+                            list(getattr(candidate.content, "parts", None) or [])
+                            if candidate.content
+                            else []
+                        )
+                        for part in parts:
+                            if getattr(part, "text", None) and not getattr(part, "thought", False):
+                                emitted = True
+                                yield StreamEvent(type="text", text=part.text)
+                            if getattr(part, "function_call", None):
+                                tool_calls.append(
+                                    ToolCall(
+                                        id=f"gemini-{uuid.uuid4().hex[:12]}",
+                                        name=part.function_call.name or "",
+                                        arguments=dict(part.function_call.args or {}),
+                                        signature=_encode_signature(
+                                            getattr(part, "thought_signature", None)
+                                        ),
+                                    )
                                 )
-                            )
-        except Exception as exc:
-            yield StreamEvent(type="error", error=self._classify(exc).as_info())
-            return
+            except Exception as exc:
+                error = self._classify(exc)
+                if (
+                    attempt == 0
+                    and error.kind is ErrorKind.QUOTA_EXHAUSTED
+                    and not emitted
+                    and not tool_calls
+                    and self._can_auto_fallback(request)
+                ):
+                    self.use_fallback_model()
+                    continue
+                yield StreamEvent(type="error", error=error.as_info())
+                return
 
-        if tool_calls:
-            yield StreamEvent(
-                type="tool_call", tool_calls=tool_calls, finish_reason=FinishReason.TOOL_CALLS
-            )
-        else:
-            finish = (
-                FinishReason.STOP if finish_name.upper() in {"STOP", ""} else FinishReason.UNKNOWN
-            )
-            yield StreamEvent(type="done", finish_reason=finish)
+            if tool_calls:
+                yield StreamEvent(
+                    type="tool_call", tool_calls=tool_calls, finish_reason=FinishReason.TOOL_CALLS
+                )
+            else:
+                finish = (
+                    FinishReason.STOP
+                    if finish_name.upper() in {"STOP", ""}
+                    else FinishReason.UNKNOWN
+                )
+                yield StreamEvent(type="done", finish_reason=finish)
+            return
 
     # --- health -----------------------------------------------------------
     async def health_check(self) -> HealthStatus:
@@ -335,19 +365,19 @@ class GeminiProvider(BaseModelProvider):
             detail = str(exc).strip() or "Gemini request timed out"
             return ProviderError(ErrorKind.TIMEOUT, detail[:300], provider=self.name)
         code = _status_code(exc)
-        message = str(exc).replace("\n", " ")[:300]
-        if code == 429 or "RESOURCE_EXHAUSTED" in message:
-            kind = (
-                ErrorKind.QUOTA_EXHAUSTED
-                if "per day" in message.lower() or "daily" in message.lower()
-                else ErrorKind.RATE_LIMIT
-            )
+        raw = str(exc).replace("\n", " ")
+        compact = raw.lower().replace("_", "").replace(" ", "")
+        message = raw[:300]
+        if code == 429 or "RESOURCE_EXHAUSTED" in raw:
+            daily = "perday" in compact or "daily" in raw.lower() or "freetierrequests" in compact
+            kind = ErrorKind.QUOTA_EXHAUSTED if daily else ErrorKind.RATE_LIMIT
+            retry_after = _retry_after_seconds(raw) if daily else 60.0
             return ProviderError(
                 kind,
                 f"Gemini quota/rate limit: {message}",
                 provider=self.name,
                 status=code or 429,
-                retry_after_s=60.0,
+                retry_after_s=retry_after,
             )
         if code in (401, 403) or "API key" in message:
             return ProviderError(
@@ -375,10 +405,23 @@ class GeminiProvider(BaseModelProvider):
         return ProviderError(ErrorKind.UNKNOWN, message, provider=self.name, status=code)
 
     def use_fallback_model(self) -> None:
-        """Switch to GEMINI_FALLBACK_MODEL after repeated quota exhaustion."""
+        """Switch to GEMINI_FALLBACK_MODEL after quota exhaustion."""
         if not self._using_fallback:
             log.warning("Gemini switching to fallback model %s", self._fallback_model)
             self._using_fallback = True
+
+
+def _retry_after_seconds(message: str) -> float:
+    """Parse Gemini's 'Please retry in 18h55m8.3s' hint (daily quota)."""
+    match = re.search(
+        r"retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?",
+        message,
+        flags=re.IGNORECASE,
+    )
+    if not match or not any(match.groups()):
+        return 3600.0
+    hours, minutes, seconds = (float(part or 0.0) for part in match.groups())
+    return max(60.0, hours * 3600.0 + minutes * 60.0 + seconds)
 
 
 def _encode_signature(value: Any) -> str | None:
