@@ -40,6 +40,7 @@ def test_application_names_are_the_allowlist():
         "explorer",
         "calculator",
         "paint",
+        "vscode",
     ]
 
 
@@ -131,6 +132,30 @@ def test_notepad_is_resolved_and_started(monkeypatch, tmp_path):
 
     assert launched.arguments == []
     assert calls[0][0] == [str(executable)]
+
+
+def test_vscode_opens_a_new_window(monkeypatch, tmp_path):
+    calls = fake_popen(monkeypatch)
+    executable = tmp_path / "Code.exe"
+    executable.write_text("", encoding="utf-8")
+    monkeypatch.setattr(apps, "_vscode_executable", lambda: executable)
+
+    launched = apps.launch("vscode")
+
+    assert launched.app == "vscode"
+    assert launched.arguments == ["--new-window"]
+    assert calls[0][0] == [str(executable), "--new-window"]
+
+
+def test_missing_vscode_explains_itself(monkeypatch):
+    calls = fake_popen(monkeypatch)
+    monkeypatch.setattr(apps, "_vscode_executable", lambda: None)
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        apps.launch("vscode")
+
+    assert "Visual Studio Code" in str(excinfo.value)
+    assert calls == []
 
 
 def test_missing_system_application_explains_itself(monkeypatch):

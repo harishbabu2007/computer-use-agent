@@ -219,6 +219,123 @@ def focus_window(hwnd: int) -> None:
         )
 
 
+def _monitor_work_area(hwnd: int) -> tuple[int, int, int, int]:
+    """Usable work area (excluding the taskbar) of the monitor holding hwnd."""
+    try:
+        user32 = ctypes.windll.user32
+
+        class _MonitorInfo(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        # MONITOR_DEFAULTTONEAREST = 2
+        hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(_MonitorInfo)
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            work = info.rcWork
+            if work.right > work.left and work.bottom > work.top:
+                return (int(work.left), int(work.top), int(work.right), int(work.bottom))
+    except Exception:
+        log.debug("GetMonitorInfoW failed; falling back to primary work area", exc_info=True)
+    try:
+        rect = wintypes.RECT()
+        # SPI_GETWORKAREA = 0x0030
+        ok = ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+        if ok and rect.right > rect.left and rect.bottom > rect.top:
+            return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        log.debug("SystemParametersInfoW failed; using screen metrics", exc_info=True)
+    width = int(ctypes.windll.user32.GetSystemMetrics(0)) or 1920
+    height = int(ctypes.windll.user32.GetSystemMetrics(1)) or 1080
+    return (0, 0, width, height)
+
+
+def _tile_rects(
+    work: tuple[int, int, int, int], layout: str, gap: int = 0
+) -> list[tuple[int, int, int, int]]:
+    """Split a work area into two exact non-overlapping rectangles."""
+    left, top, right, bottom = work
+    width = max(1, right - left)
+    height = max(1, bottom - top)
+    gap = max(0, min(gap, min(width, height) // 10))
+    if layout == "stacked":
+        half = (height - gap) // 2
+        return [(left, top, right, top + half), (left, top + half + gap, right, bottom)]
+    half = (width - gap) // 2
+    return [(left, top, left + half, bottom), (left + half + gap, top, right, bottom)]
+
+
+def _place_window(hwnd: int, target: tuple[int, int, int, int]) -> None:
+    x1, y1, x2, y2 = target
+    try:
+        if win32gui.IsIconic(hwnd) or win32gui.IsZoomed(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            time.sleep(0.1)
+        outer = win32gui.GetWindowRect(hwnd)
+        visible = _dwm_rect(hwnd)
+        if visible is not None:
+            # Compensate for DWM's invisible resize borders so the visible
+            # content edge lines up with the requested rectangle.
+            dl = visible.left - outer[0]
+            dt = visible.top - outer[1]
+            dr = outer[2] - visible.right
+            db = outer[3] - visible.bottom
+        else:
+            dl = dt = dr = db = 0
+        flags = (
+            getattr(win32con, "SWP_NOZORDER", 0x0004)
+            | getattr(win32con, "SWP_NOACTIVATE", 0x0010)
+            | getattr(win32con, "SWP_SHOWWINDOW", 0x0040)
+        )
+        win32gui.SetWindowPos(
+            hwnd,
+            0,
+            x1 - dl,
+            y1 - dt,
+            (x2 - x1) + dl + dr,
+            (y2 - y1) + dt + db,
+            flags,
+        )
+    except win32gui.error as exc:
+        raise BackendError(
+            BackendErrorKind.FAILED, f"could not reposition window {hwnd}: {exc}"
+        ) from exc
+
+
+def tile_windows(
+    left_hwnd: int, right_hwnd: int, *, layout: str = "side_by_side", gap: int = 0
+) -> list[WindowInfo]:
+    """Place two distinct windows side by side (or stacked) on one monitor.
+
+    Uses SetWindowPos directly instead of Windows Snap keyboard shortcuts so it
+    works regardless of which window currently has focus and cannot accidentally
+    move the same window twice. Returns the resulting window descriptions.
+    """
+    if layout not in {"side_by_side", "stacked"}:
+        raise BackendError(
+            BackendErrorKind.INVALID_STATE, "layout must be 'side_by_side' or 'stacked'"
+        )
+    if left_hwnd == right_hwnd:
+        raise BackendError(
+            BackendErrorKind.INVALID_STATE,
+            "the two windows resolve to the same window; choose two different windows",
+        )
+    for hwnd in (left_hwnd, right_hwnd):
+        if not win32gui.IsWindow(hwnd):
+            raise BackendError(BackendErrorKind.NOT_FOUND, f"window handle {hwnd} no longer exists")
+    work = _monitor_work_area(left_hwnd)
+    rects = _tile_rects(work, layout, gap)
+    _place_window(left_hwnd, rects[0])
+    _place_window(right_hwnd, rects[1])
+    time.sleep(0.1)
+    return [describe_window(left_hwnd), describe_window(right_hwnd)]
+
+
 def request_close(hwnd: int, *, wait_s: float = 2.0) -> None:
     try:
         win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
@@ -239,5 +356,6 @@ __all__ = [
     "focus_window",
     "list_windows",
     "request_close",
+    "tile_windows",
     "win32process_pid",
 ]

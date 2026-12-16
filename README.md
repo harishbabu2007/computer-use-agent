@@ -189,10 +189,15 @@ extension mode is the default and the only one that sees your normal sessions.
    current virtual desktop (pyvda/Win32) and focuses it before Playwright
    attaches. Existing Chrome windows on other desktops are never
    moved, reused or closed. `desktop_open_application` exposes the same
-   launcher for Chrome, Notepad, Explorer, Calculator and Paint; there is no
-   shell and no free-form command line. Windows APIs own app/window lifecycle;
-   Playwright is still required for the page DOM because Chrome does not expose
-   web-page content through Windows UI Automation.
+   launcher for Chrome, Notepad, Explorer, Calculator, Paint and Visual Studio
+   Code (`vscode`, always started with `--new-window`); there is no shell and no
+   free-form command line. Newly opened apps are waited on for up to
+   `APP_WINDOW_TIMEOUT_S` and their window handle is returned. Use
+   `desktop_tile_windows` to place two distinct windows side by side or stacked;
+   it repositions them directly with Win32 instead of relying on focused Snap
+   key presses. Windows APIs own app/window lifecycle; Playwright is still
+   required for the page DOM because Chrome does not expose web-page content
+   through Windows UI Automation.
 5. The connection opens a Playwright "connect" tab in that profile. Select the
    tabs to share and approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S`
    (default 120 s).
@@ -364,7 +369,7 @@ Key groups:
 | --- | --- |
 | FreeLLMAPI | `FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `FREELLMAPI_MODEL`, `FREELLMAPI_TIMEOUT_S`, `FREELLMAPI_FIRST_EVENT_TIMEOUT_S` |
 | Gemini | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` |
-| Chrome | `CHROME_CONNECTION_MODE`, `CHROME_PROFILE_DIR`, `CHROME_EXECUTABLE_PATH`, `CHROME_USER_DATA_DIR`, `CHROME_CDP_URL`, `CHROME_AUTOMATION_PROFILE_DIR`, `PLAYWRIGHT_EXTENSION_TOKEN`, `CHROME_CONNECT_TIMEOUT_S`, `CHROME_WINDOW_TIMEOUT_S` |
+| Chrome / windows | `CHROME_CONNECTION_MODE`, `CHROME_PROFILE_DIR`, `CHROME_EXECUTABLE_PATH`, `CHROME_USER_DATA_DIR`, `CHROME_CDP_URL`, `CHROME_AUTOMATION_PROFILE_DIR`, `PLAYWRIGHT_EXTENSION_TOKEN`, `CHROME_CONNECT_TIMEOUT_S`, `CHROME_WINDOW_TIMEOUT_S`, `APP_WINDOW_TIMEOUT_S` |
 | Budgets | `AGENT_MAX_ITERATIONS`, `AGENT_MAX_ACTIONS`, `AGENT_MAX_BATCH_ACTIONS`, `AGENT_MAX_RECOVERY_ATTEMPTS`, `AGENT_MAX_TASK_SECONDS`, `MODEL_REQUEST_TIMEOUT_S`, `MODEL_STREAM_IDLE_TIMEOUT_S`, `MODEL_TEMPERATURE`, `TOOL_TIMEOUT_S` |
 | Perception | `VISION_MODE`, `SCREENSHOT_MAX_EDGE`, `SCREENSHOT_JPEG_QUALITY`, `UI_TREE_MAX_NODES`, `UI_TREE_MAX_DEPTH`, `UI_NAME_MAX_CHARS`, `OCR_ENABLED`, `BROWSER_ALLOW_JS_EVAL` |
 | Memory | `DB_PATH`, `CONTEXT_BUDGET_TOKENS`, `CONTEXT_KEEP_RECENT_MESSAGES`, `SCREENSHOT_RETENTION_HOURS` |

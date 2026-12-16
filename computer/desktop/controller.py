@@ -27,6 +27,18 @@ from config.settings import Settings
 
 log = logging.getLogger("agent.desktop.controller")
 
+# Process names / title hints used to identify the window of a launched app.
+_APP_WINDOW_HINTS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "notepad": (frozenset({"notepad.exe"}), ("notepad",)),
+    "explorer": (frozenset({"explorer.exe"}), ("file explorer",)),
+    "calculator": (
+        frozenset({"calculatorapp.exe", "calculator.exe", "applicationframehost.exe", "calc.exe"}),
+        ("calculator",),
+    ),
+    "paint": (frozenset({"mspaint.exe", "paintapp.exe"}), ("paint",)),
+    "vscode": (frozenset({"code.exe"}), ("visual studio code",)),
+}
+
 
 class DesktopController(DesktopBackend):
     """Async facade over Win32/UIA/pyautogui. Safe to construct before COM setup."""
@@ -48,6 +60,26 @@ class DesktopController(DesktopBackend):
         self, *, title: str | None = None, handle: int | None = None
     ) -> WindowInfo:
         return await self._worker.run(self._focus, title, handle)
+
+    async def tile_windows(
+        self,
+        *,
+        left_title: str | None = None,
+        left_handle: int | None = None,
+        right_title: str | None = None,
+        right_handle: int | None = None,
+        layout: str = "side_by_side",
+        gap: int = 0,
+    ) -> list[WindowInfo]:
+        return await self._worker.run(
+            self._tile_windows,
+            left_title,
+            left_handle,
+            right_title,
+            right_handle,
+            layout,
+            gap,
+        )
 
     async def close_window(
         self, *, title: str | None = None, handle: int | None = None
@@ -135,6 +167,7 @@ class DesktopController(DesktopBackend):
     ) -> LaunchedApplication:
         is_chrome = (app or "").strip().lower() == "chrome"
         before: set[int] | None = None
+        before_app_handles: set[int] | None = None
         if is_chrome:
             try:
                 before = set(virtual_desktop.chrome_window_handles())
@@ -144,6 +177,18 @@ class DesktopController(DesktopBackend):
                 # than leaving placement to Chrome.
                 log.warning(
                     "could not enumerate existing Chrome windows; skipping window placement",
+                    exc_info=True,
+                )
+        else:
+            try:
+                before_app_handles = {
+                    info.handle
+                    for info in windows.list_windows(include_minimized=True)
+                    if info.handle is not None
+                }
+            except Exception:
+                log.warning(
+                    "could not snapshot existing windows; skipping new-window tracking",
                     exc_info=True,
                 )
         try:
@@ -160,9 +205,84 @@ class DesktopController(DesktopBackend):
         except OSError as exc:
             raise BackendError(BackendErrorKind.FAILED, str(exc)) from exc
 
-        if not is_chrome or before is None:
+        if is_chrome:
+            if before is None:
+                return launched
+            return self._place_new_chrome_window(launched, before)
+        if before_app_handles is None:
             return launched
-        return self._place_new_chrome_window(launched, before)
+        return self._place_new_app_window(launched, before_app_handles)
+
+    @staticmethod
+    def _pick_app_window(
+        candidates: list[WindowInfo], launched: LaunchedApplication
+    ) -> WindowInfo | None:
+        for info in candidates:
+            if launched.pid is not None and info.pid == launched.pid:
+                return info
+        processes, title_hints = _APP_WINDOW_HINTS.get(launched.app, (frozenset(), ()))
+        process_names = {name.casefold() for name in processes}
+        for info in candidates:
+            if info.process and info.process.casefold() in process_names:
+                return info
+        for info in candidates:
+            title = info.title.casefold()
+            if any(hint in title for hint in title_hints):
+                return info
+        return None
+
+    def _wait_for_new_app_window(
+        self, launched: LaunchedApplication, before: set[int]
+    ) -> tuple[WindowInfo | None, bool]:
+        deadline = time.monotonic() + self.settings.app_window_timeout_s
+        while True:
+            try:
+                current = windows.list_windows(include_minimized=True)
+            except Exception:
+                log.debug("could not list windows while waiting", exc_info=True)
+                current = []
+            new = [
+                info for info in current if info.handle is not None and info.handle not in before
+            ]
+            if new:
+                match = self._pick_app_window(new, launched)
+                if match is not None:
+                    return match, True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        try:
+            current = windows.list_windows(include_minimized=True)
+        except Exception:
+            current = []
+        return self._pick_app_window(current, launched), False
+
+    def _place_new_app_window(
+        self, launched: LaunchedApplication, before: set[int]
+    ) -> LaunchedApplication:
+        info, is_new = self._wait_for_new_app_window(launched, before)
+        if info is None or info.handle is None:
+            log.warning(
+                "%s started but no matching window appeared within %.1fs",
+                launched.app,
+                self.settings.app_window_timeout_s,
+            )
+            return launched
+        hwnd = info.handle
+        try:
+            windows.focus_window(hwnd)
+        except BackendError:
+            log.warning("could not focus new window %s for %s", hwnd, launched.app, exc_info=True)
+        if is_new:
+            detail = launched.detail + f"; new window {hwnd}"
+        else:
+            log.warning(
+                "no new top-level window for %s; using existing window %s", launched.app, hwnd
+            )
+            detail = (
+                launched.detail + f"; existing window {hwnd} (no new top-level window appeared)"
+            )
+        return launched.model_copy(update={"window_handle": hwnd, "detail": detail})
 
     def _wait_for_new_chrome_window(self, before: set[int]) -> int | None:
         deadline = time.monotonic() + self.settings.chrome_window_timeout_s
@@ -233,6 +353,24 @@ class DesktopController(DesktopBackend):
         hwnd = windows.find_window(title=title, handle=handle)
         windows.focus_window(hwnd)
         return windows.describe_window(hwnd, foreground=hwnd)
+
+    def _tile_windows(
+        self,
+        left_title: str | None,
+        left_handle: int | None,
+        right_title: str | None,
+        right_handle: int | None,
+        layout: str,
+        gap: int,
+    ) -> list[WindowInfo]:
+        left = windows.find_window(title=left_title, handle=left_handle)
+        right = windows.find_window(title=right_title, handle=right_handle)
+        if left == right:
+            raise BackendError(
+                BackendErrorKind.INVALID_STATE,
+                "left and right resolve to the same window; choose two different windows",
+            )
+        return windows.tile_windows(left, right, layout=layout, gap=gap)
 
     def _close(self, title: str | None, handle: int | None) -> ActionOutcome:
         hwnd = windows.find_window(title=title, handle=handle)

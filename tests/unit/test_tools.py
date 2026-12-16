@@ -15,6 +15,7 @@ from computer.types import (
     BrowserPageInfo,
     BrowserTabInfo,
     LaunchedApplication,
+    Rect,
     ScreenCapture,
     WindowInfo,
 )
@@ -42,6 +43,44 @@ class FakeDesktop:
         if self.click_error is not None:
             raise self.click_error
         return ActionOutcome(detail="clicked")
+
+    async def tile_windows(
+        self,
+        *,
+        left_title: str | None = None,
+        left_handle: int | None = None,
+        right_title: str | None = None,
+        right_handle: int | None = None,
+        layout: str = "side_by_side",
+        gap: int = 0,
+    ) -> list[WindowInfo]:
+        self.calls.append(
+            (
+                "tile_windows",
+                {
+                    "left_title": left_title,
+                    "left_handle": left_handle,
+                    "right_title": right_title,
+                    "right_handle": right_handle,
+                    "layout": layout,
+                    "gap": gap,
+                },
+            )
+        )
+        if layout == "stacked":
+            rects = [
+                Rect(left=0, top=0, right=1000, bottom=400),
+                Rect(left=0, top=400, right=1000, bottom=800),
+            ]
+        else:
+            rects = [
+                Rect(left=0, top=0, right=500, bottom=800),
+                Rect(left=500, top=0, right=1000, bottom=800),
+            ]
+        return [
+            WindowInfo(handle=left_handle or 1, title=left_title or "Code", rect=rects[0]),
+            WindowInfo(handle=right_handle or 2, title=right_title or "Notepad", rect=rects[1]),
+        ]
 
     async def close_window(
         self, *, title: str | None = None, handle: int | None = None
@@ -221,6 +260,53 @@ async def test_desktop_open_application_rejects_profile_for_other_apps(tmp_path)
     assert result.error is not None
     assert "only apply to Chrome" in str(result.error.detail)
     assert desktop.calls == []
+
+
+async def test_desktop_tile_windows_places_two_windows_side_by_side(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="desktop_tile_windows",
+        arguments={
+            "left": {"title": "Visual Studio Code"},
+            "right": {"handle": 44},
+            "layout": "side_by_side",
+        },
+        ctx=ctx(settings, desktop=desktop),
+    )
+
+    assert result.ok
+    assert result.data["verified"] is True
+    assert result.data["layout"] == "side_by_side"
+    assert [window["handle"] for window in result.data["windows"]] == [1, 44]
+    assert desktop.calls[0] == (
+        "tile_windows",
+        {
+            "left_title": "Visual Studio Code",
+            "left_handle": None,
+            "right_title": None,
+            "right_handle": 44,
+            "layout": "side_by_side",
+            "gap": 0,
+        },
+    )
+
+
+async def test_desktop_open_application_accepts_vscode(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="desktop_open_application",
+        arguments={"app": "vscode"},
+        ctx=ctx(settings, desktop=desktop),
+    )
+
+    assert result.ok
+    assert desktop.calls == [("open_application", {"app": "vscode", "profile": None, "url": None})]
 
 
 def test_js_tool_only_registered_when_allowed(tmp_path):

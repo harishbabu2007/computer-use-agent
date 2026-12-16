@@ -30,6 +30,7 @@ APPLICATIONS: Mapping[str, str] = {
     "explorer": "File Explorer",
     "calculator": "Calculator",
     "paint": "Paint",
+    "vscode": "Visual Studio Code",
 }
 
 _SYSTEM_EXECUTABLES: Mapping[str, str] = {
@@ -65,6 +66,25 @@ def _system_executable(name: str) -> Path | None:
     windir = os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
     candidate = Path(windir) / "System32" / name
     return candidate if candidate.is_file() else None
+
+
+def _vscode_executable() -> Path | None:
+    """Locate the real Visual Studio Code executable (user or system install)."""
+    candidates: list[Path] = []
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "Programs" / "Microsoft VS Code" / "Code.exe")
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(Path(base) / "Microsoft VS Code" / "Code.exe")
+    found = shutil.which("Code.exe")
+    if found:
+        candidates.append(Path(found))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _chrome_executable(explicit: Path | None) -> Path:
@@ -123,6 +143,15 @@ def launch(
         arguments.append("--new-window")
         if url:
             arguments.append(_validate_url(url))
+    elif name == "vscode":
+        found_code = _vscode_executable()
+        if found_code is None:
+            raise FileNotFoundError(
+                "Visual Studio Code (Code.exe) was not found on this machine; "
+                "install VS Code or add it to PATH"
+            )
+        executable = found_code
+        arguments.append("--new-window")
     else:
         executable_name = _SYSTEM_EXECUTABLES[name]
         found = _system_executable(executable_name)

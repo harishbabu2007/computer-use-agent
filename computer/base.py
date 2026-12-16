@@ -35,6 +35,17 @@ class DesktopBackend(Protocol):
         self, *, title: str | None = None, handle: int | None = None
     ) -> WindowInfo: ...
 
+    async def tile_windows(
+        self,
+        *,
+        left_title: str | None = None,
+        left_handle: int | None = None,
+        right_title: str | None = None,
+        right_handle: int | None = None,
+        layout: str = "side_by_side",
+        gap: int = 0,
+    ) -> list[WindowInfo]: ...
+
     async def close_window(
         self, *, title: str | None = None, handle: int | None = None
     ) -> ActionOutcome: ...

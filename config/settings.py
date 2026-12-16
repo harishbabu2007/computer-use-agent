@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     playwright_extension_token: SecretStr | None = None
     chrome_connect_timeout_s: float = 120.0
     chrome_window_timeout_s: float = Field(default=6.0, gt=0)
+    app_window_timeout_s: float = Field(default=6.0, gt=0)
 
     # --- Agent budgets ----------------------------------------------------
     agent_max_iterations: int = Field(default=40, ge=1, le=500)

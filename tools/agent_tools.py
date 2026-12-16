@@ -72,6 +72,36 @@ class WindowSelector(_Args):
         return self
 
 
+class WindowRef(_Args):
+    title: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="Case-insensitive substring of the window title.",
+    )
+    handle: int | None = Field(default=None, description="Exact window handle, if known.")
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> Self:
+        if self.title is None and self.handle is None:
+            raise ValueError("provide either 'title' or 'handle'")
+        return self
+
+
+class TileWindowsArgs(_Args):
+    left: WindowRef = Field(
+        description="First window: left half for side_by_side, or top half for stacked."
+    )
+    right: WindowRef = Field(
+        description="Second window: right half for side_by_side, or bottom half for stacked."
+    )
+    layout: Literal["side_by_side", "stacked"] = Field(
+        default="side_by_side",
+        description="side_by_side puts them left/right; stacked puts them top/bottom.",
+    )
+    gap: int = Field(default=0, ge=0, le=64, description="Pixels between the two windows.")
+
+
 class UiTreeArgs(_Args):
     title: str | None = Field(
         default=None,
@@ -148,8 +178,11 @@ class VirtualDesktopArgs(_Args):
 
 
 class OpenApplicationArgs(_Args):
-    app: Literal["chrome", "notepad", "explorer", "calculator", "paint"] = Field(
-        description="Application to start. This is the complete allowlist."
+    app: Literal["chrome", "notepad", "explorer", "calculator", "paint", "vscode"] = Field(
+        description=(
+            "Application to start. This is the complete allowlist. 'vscode' starts "
+            "Visual Studio Code with a new window."
+        )
     )
     profile: str | None = Field(
         default=None,
@@ -375,6 +408,49 @@ async def _focus_window(args: WindowSelector, ctx: ToolContext) -> dict[str, Any
         "handle": info.handle,
         "rect": info.rect.as_dict() if info.rect else None,
     }
+
+
+async def _tile_windows(args: TileWindowsArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    infos: list[WindowInfo] = await desktop.tile_windows(
+        left_title=args.left.title,
+        left_handle=args.left.handle,
+        right_title=args.right.title,
+        right_handle=args.right.handle,
+        layout=args.layout,
+        gap=args.gap,
+    )
+    windows = [
+        {
+            "handle": info.handle,
+            "title": info.title,
+            "process": info.process,
+            "foreground": info.is_foreground,
+            "rect": info.rect.as_dict() if info.rect else None,
+        }
+        for info in infos
+    ]
+    return {
+        "layout": args.layout,
+        "verified": _tiled_verified(windows, args.layout),
+        "windows": windows,
+    }
+
+
+def _tiled_verified(windows: list[dict[str, Any]], layout: str) -> bool:
+    if len(windows) != 2:
+        return False
+    first = windows[0].get("rect")
+    second = windows[1].get("rect")
+    if not first or not second:
+        return False
+    if layout == "stacked":
+        return bool(
+            first["bottom"] <= second["top"] + 8 and min(first["width"], second["width"]) > 50
+        )
+    return bool(
+        first["right"] <= second["left"] + 8 and min(first["height"], second["height"]) > 50
+    )
 
 
 async def _close_window(args: WindowSelector, ctx: ToolContext) -> dict[str, Any]:
@@ -653,6 +729,21 @@ def desktop_tools() -> list[Tool]:
             requires="desktop",
         ),
         Tool(
+            name="desktop_tile_windows",
+            description=(
+                "Place two distinct windows side by side (left/right) or stacked (top/bottom) "
+                "on one monitor using Win32 window positioning. Use this whenever the user asks "
+                "to arrange windows, put windows side by side, split the screen, or compare two "
+                "windows. Do NOT use desktop_press_keys with win+left/win+right for this: Snap "
+                "acts on whichever window is focused and often moves the same window twice. "
+                "Returns the resulting rectangles and verified=true when they no longer overlap."
+            ),
+            args_model=TileWindowsArgs,
+            handler=_tile_windows,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
             name="desktop_close_window",
             description=(
                 "Close a window. Unsaved changes may be lost; only use when the user asked "
@@ -740,12 +831,16 @@ def desktop_tools() -> list[Tool]:
         Tool(
             name="desktop_open_application",
             description=(
-                "Start an allowlisted Windows application: chrome, notepad, explorer, "
-                "calculator or paint. For Chrome, pass the profile directory to open that "
-                "profile (for example 'Profile 3'); Chrome always opens a fresh window on the "
-                "current virtual desktop. Prefer browser_connect_profile when the task is about "
-                "web pages: it opens a fresh Chrome window through Windows first, then attaches "
-                "Playwright to the same profile."
+                "Open a new window of an allowlisted Windows application: chrome, notepad, "
+                "explorer, calculator, paint or vscode (Visual Studio Code). Use this to open "
+                "apps instead of guessing keyboard shortcuts — Ctrl+Shift+N does not open VS "
+                "Code and acts on whatever app happens to be focused. The result includes "
+                "window_handle for the new window, which can be passed to desktop_tile_windows. "
+                "For Chrome, pass the profile directory to open that profile (for example "
+                "'Profile 3'); Chrome always opens a fresh window on the current virtual "
+                "desktop. Prefer browser_connect_profile when the task is about web pages: it "
+                "opens a fresh Chrome window through Windows first, then attaches Playwright "
+                "to the same profile."
             ),
             args_model=OpenApplicationArgs,
             handler=_open_application,

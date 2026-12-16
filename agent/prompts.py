@@ -47,6 +47,17 @@ Operating rules:
     open an application or a Chrome URL on the desktop. Never assume the
     configured profile is the right one; the browser observation shows which
     profile is connected.
+12. To open a new app window, call desktop_open_application (for example
+    app="vscode" or app="notepad"). Never use desktop_press_keys like ctrl+shift+n
+    to open an application — that acts on the currently focused app (in Chrome it
+    opens incognito, and it does not start VS Code). The tool result returns a
+    window_handle; keep it for arranging windows.
+13. To put two windows side by side, call desktop_tile_windows(left=...,
+    right=..., layout="side_by_side") with their titles or handles. Never use
+    win+left / win+right Snap keys or drag coordinates for this: keyboard Snap
+    acts on the focused window and often moves the same window twice. Check that
+    the result has verified=true and both rectangles are as expected before
+    calling task_complete.
 
 Environment:
 - OS: Windows 11, local interactive session (no administrator privileges)

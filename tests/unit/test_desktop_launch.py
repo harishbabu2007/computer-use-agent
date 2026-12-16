@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from computer.desktop import apps, virtual_desktop, windows
 from computer.desktop.controller import DesktopController
-from computer.types import BackendError, BackendErrorKind, LaunchedApplication
+from computer.types import BackendError, BackendErrorKind, LaunchedApplication, WindowInfo
 from tests.conftest import make_settings
 
 
@@ -107,6 +107,67 @@ def test_open_application_skips_placement_when_snapshot_fails(tmp_path, monkeypa
         assert result.window_handle is None
         assert moved == []
         assert focused == []
+    finally:
+        asyncio.run(controller.aclose())
+
+
+def test_open_application_returns_new_window_handle_for_notepad(tmp_path, monkeypatch):
+    controller = _controller(tmp_path, app_window_timeout_s=0.2)
+    try:
+        launched = LaunchedApplication(
+            app="notepad",
+            executable="C:/Windows/System32/notepad.exe",
+            pid=42,
+            detail="started Notepad",
+        )
+        monkeypatch.setattr(apps, "launch", lambda *args, **kwargs: launched)
+        existing = WindowInfo(handle=100, title="Old Notepad", process="Notepad.exe")
+        fresh = WindowInfo(handle=303, title="Untitled - Notepad", process="Notepad.exe", pid=42)
+        snapshots = iter([[existing], [existing, fresh]])
+        monkeypatch.setattr(
+            windows,
+            "list_windows",
+            lambda **kwargs: next(snapshots, [existing, fresh]),
+        )
+        focused: list[int] = []
+        monkeypatch.setattr(windows, "focus_window", focused.append)
+
+        result = controller._open_application("notepad", None, None)
+
+        assert result.window_handle == 303
+        assert focused == [303]
+        assert "new window 303" in result.detail
+    finally:
+        asyncio.run(controller.aclose())
+
+
+def test_tile_rects_split_exact_work_area_without_overlap():
+    work = (0, 0, 1920, 1080)
+
+    left, right = windows._tile_rects(work, "side_by_side")
+
+    assert left == (0, 0, 960, 1080)
+    assert right == (960, 0, 1920, 1080)
+    assert left[2] == right[0]
+
+    top, bottom = windows._tile_rects(work, "stacked", gap=10)
+
+    assert top[1] == 0 and bottom[3] == 1080
+    assert top[3] + 10 == bottom[1]
+
+
+def test_controller_tile_windows_rejects_same_window(tmp_path, monkeypatch):
+    controller = _controller(tmp_path)
+    try:
+        monkeypatch.setattr(windows, "find_window", lambda **_: 77)
+
+        try:
+            controller._tile_windows("Code", None, "Visual Studio Code", None, "side_by_side", 0)
+        except BackendError as exc:
+            assert exc.kind is BackendErrorKind.INVALID_STATE
+            assert "same window" in exc.message
+        else:  # pragma: no cover
+            raise AssertionError("expected BackendError")
     finally:
         asyncio.run(controller.aclose())
 
