@@ -82,6 +82,42 @@ class FakeDesktop:
             WindowInfo(handle=right_handle or 2, title=right_title or "Notepad", rect=rects[1]),
         ]
 
+    async def move_window(
+        self,
+        *,
+        title: str | None = None,
+        handle: int | None = None,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+    ) -> WindowInfo:
+        self.calls.append(
+            (
+                "move_window",
+                {
+                    "title": title,
+                    "handle": handle,
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                },
+            )
+        )
+        return WindowInfo(
+            handle=handle or 1,
+            title=title or "App",
+            rect=Rect(left=x, top=y, right=x + width, bottom=y + height),
+        )
+
+    async def snap_window(
+        self, *, title: str | None = None, handle: int | None = None, position: str
+    ) -> WindowInfo:
+        self.calls.append(("snap_window", {"title": title, "handle": handle, "position": position}))
+        rect = Rect(left=0, top=0, right=640, bottom=720)
+        return WindowInfo(handle=handle or 1, title=title or "App", rect=rect)
+
     async def close_window(
         self, *, title: str | None = None, handle: int | None = None
     ) -> ActionOutcome:
@@ -292,6 +328,68 @@ async def test_desktop_tile_windows_places_two_windows_side_by_side(tmp_path):
             "gap": 0,
         },
     )
+
+
+async def test_desktop_open_application_accepts_arbitrary_app_name(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="desktop_open_application",
+        arguments={"app": "Microsoft Word"},
+        ctx=ctx(settings, desktop=desktop),
+    )
+
+    assert result.ok
+    assert desktop.calls == [
+        ("open_application", {"app": "Microsoft Word", "profile": None, "url": None})
+    ]
+
+
+async def test_desktop_move_and_snap_window(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+    registry = build_default_registry(settings)
+
+    moved = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_move_window",
+        arguments={"title": "Untitled - Notepad", "x": 100, "y": 50, "width": 800, "height": 600},
+        ctx=ctx(settings, desktop=desktop),
+    )
+    snapped = await registry.execute(
+        tool_call_id="c2",
+        name="desktop_snap_window",
+        arguments={"handle": 77, "position": "right"},
+        ctx=ctx(settings, desktop=desktop),
+    )
+
+    assert moved.ok
+    assert moved.data["rect"] == {
+        "left": 100,
+        "top": 50,
+        "right": 900,
+        "bottom": 650,
+        "width": 800,
+        "height": 600,
+    }
+    assert snapped.ok
+    assert snapped.data["position"] == "right"
+    assert desktop.calls == [
+        (
+            "move_window",
+            {
+                "title": "Untitled - Notepad",
+                "handle": None,
+                "x": 100,
+                "y": 50,
+                "width": 800,
+                "height": 600,
+            },
+        ),
+        ("snap_window", {"title": None, "handle": 77, "position": "right"}),
+    ]
 
 
 async def test_desktop_open_application_accepts_vscode(tmp_path):

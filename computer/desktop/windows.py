@@ -336,6 +336,99 @@ def tile_windows(
     return [describe_window(left_hwnd), describe_window(right_hwnd)]
 
 
+SNAP_POSITIONS = frozenset(
+    {
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "top_left",
+        "top_right",
+        "bottom_left",
+        "bottom_right",
+        "center",
+        "maximize",
+        "minimize",
+        "restore",
+    }
+)
+
+
+def _snap_rect(work: tuple[int, int, int, int], position: str) -> tuple[int, int, int, int]:
+    left, top, right, bottom = work
+    half_w = (right - left) // 2
+    half_h = (bottom - top) // 2
+    mid_x = left + half_w
+    mid_y = top + half_h
+    rects = {
+        "left": (left, top, mid_x, bottom),
+        "right": (mid_x, top, right, bottom),
+        "top": (left, top, right, mid_y),
+        "bottom": (left, mid_y, right, bottom),
+        "top_left": (left, top, mid_x, mid_y),
+        "top_right": (mid_x, top, right, mid_y),
+        "bottom_left": (left, mid_y, mid_x, bottom),
+        "bottom_right": (mid_x, mid_y, right, bottom),
+    }
+    return rects[position]
+
+
+def move_window(hwnd: int, *, x: int, y: int, width: int, height: int) -> WindowInfo:
+    """Move and resize a window to an exact rectangle (restoring if needed)."""
+    if not win32gui.IsWindow(hwnd):
+        raise BackendError(BackendErrorKind.NOT_FOUND, f"window handle {hwnd} no longer exists")
+    if width < 100 or height < 100:
+        raise BackendError(
+            BackendErrorKind.INVALID_STATE, "window width and height must be at least 100 pixels"
+        )
+    _place_window(hwnd, (x, y, x + width, y + height))
+    time.sleep(0.08)
+    return describe_window(hwnd)
+
+
+def snap_window(hwnd: int, *, position: str) -> WindowInfo:
+    """Snap one window to a half/quadrant, center it, or maximize/minimize/restore."""
+    if position not in SNAP_POSITIONS:
+        raise BackendError(
+            BackendErrorKind.INVALID_STATE,
+            "position must be one of: " + ", ".join(sorted(SNAP_POSITIONS)),
+        )
+    if not win32gui.IsWindow(hwnd):
+        raise BackendError(BackendErrorKind.NOT_FOUND, f"window handle {hwnd} no longer exists")
+    if position == "restore":
+        if win32gui.IsIconic(hwnd) or win32gui.IsZoomed(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        time.sleep(0.1)
+        return describe_window(hwnd)
+    if position == "minimize":
+        win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+        time.sleep(0.1)
+        return describe_window(hwnd)
+    if position == "maximize":
+        win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+        time.sleep(0.1)
+        return describe_window(hwnd)
+
+    work = _monitor_work_area(hwnd)
+    if position == "center":
+        if win32gui.IsIconic(hwnd) or win32gui.IsZoomed(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            time.sleep(0.1)
+        left, top, right, bottom = work
+        outer = win32gui.GetWindowRect(hwnd)
+        current_w = max(100, outer[2] - outer[0])
+        current_h = max(100, outer[3] - outer[1])
+        width = min(current_w, right - left)
+        height = min(current_h, bottom - top)
+        x = left + (right - left - width) // 2
+        y = top + (bottom - top - height) // 2
+        _place_window(hwnd, (x, y, x + width, y + height))
+    else:
+        _place_window(hwnd, _snap_rect(work, position))
+    time.sleep(0.08)
+    return describe_window(hwnd)
+
+
 def request_close(hwnd: int, *, wait_s: float = 2.0) -> None:
     try:
         win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
@@ -351,11 +444,14 @@ def request_close(hwnd: int, *, wait_s: float = 2.0) -> None:
 
 
 __all__ = [
+    "SNAP_POSITIONS",
     "describe_window",
     "find_window",
     "focus_window",
     "list_windows",
+    "move_window",
     "request_close",
+    "snap_window",
     "tile_windows",
     "win32process_pid",
 ]

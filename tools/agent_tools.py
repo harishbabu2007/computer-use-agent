@@ -102,6 +102,38 @@ class TileWindowsArgs(_Args):
     gap: int = Field(default=0, ge=0, le=64, description="Pixels between the two windows.")
 
 
+class MoveWindowArgs(WindowSelector):
+    x: int = Field(ge=-10000, le=10000, description="Left edge of the window in screen pixels.")
+    y: int = Field(ge=-10000, le=10000, description="Top edge of the window in screen pixels.")
+    width: int = Field(ge=100, le=10000, description="Window width in pixels.")
+    height: int = Field(ge=100, le=10000, description="Window height in pixels.")
+
+
+SnapPosition = Literal[
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+    "center",
+    "maximize",
+    "minimize",
+    "restore",
+]
+
+
+class SnapWindowArgs(WindowSelector):
+    position: SnapPosition = Field(
+        description=(
+            "Where to place the window: left/right/top/bottom half, one of the four "
+            "quadrants, center, maximize, minimize or restore."
+        )
+    )
+
+
 class UiTreeArgs(_Args):
     title: str | None = Field(
         default=None,
@@ -178,11 +210,15 @@ class VirtualDesktopArgs(_Args):
 
 
 class OpenApplicationArgs(_Args):
-    app: Literal["chrome", "notepad", "explorer", "calculator", "paint", "vscode"] = Field(
+    app: str = Field(
+        min_length=1,
+        max_length=260,
         description=(
-            "Application to start. This is the complete allowlist. 'vscode' starts "
-            "Visual Studio Code with a new window."
-        )
+            "Application to start: a friendly/Start Menu name (for example 'Word', "
+            "'Excel', 'Spotify', 'Notepad', 'Visual Studio Code'), an executable on PATH "
+            "(for example 'winword.exe'), or a full path to an .exe file. Friendly "
+            "aliases chrome, notepad, explorer, calculator, paint and vscode also work."
+        ),
     )
     profile: str | None = Field(
         default=None,
@@ -201,7 +237,9 @@ class OpenApplicationArgs(_Args):
 
     @model_validator(mode="after")
     def _chrome_only(self) -> Self:
-        if self.app != "chrome" and (self.profile or self.url):
+        if self.app.strip().casefold() not in {"chrome", "google chrome"} and (
+            self.profile or self.url
+        ):
             raise ValueError("'profile' and 'url' only apply to Chrome")
         if self.profile and not re.fullmatch(r"[A-Za-z0-9 ._-]{1,64}", self.profile):
             raise ValueError(
@@ -451,6 +489,40 @@ def _tiled_verified(windows: list[dict[str, Any]], layout: str) -> bool:
     return bool(
         first["right"] <= second["left"] + 8 and min(first["height"], second["height"]) > 50
     )
+
+
+async def _move_window(args: MoveWindowArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    info: WindowInfo = await desktop.move_window(
+        title=args.title,
+        handle=args.handle,
+        x=args.x,
+        y=args.y,
+        width=args.width,
+        height=args.height,
+    )
+    return {
+        "title": info.title,
+        "handle": info.handle,
+        "rect": info.rect.as_dict() if info.rect else None,
+        "foreground": info.is_foreground,
+        "minimized": info.is_minimized,
+    }
+
+
+async def _snap_window(args: SnapWindowArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    info: WindowInfo = await desktop.snap_window(
+        title=args.title, handle=args.handle, position=args.position
+    )
+    return {
+        "title": info.title,
+        "handle": info.handle,
+        "position": args.position,
+        "rect": info.rect.as_dict() if info.rect else None,
+        "foreground": info.is_foreground,
+        "minimized": info.is_minimized,
+    }
 
 
 async def _close_window(args: WindowSelector, ctx: ToolContext) -> dict[str, Any]:
@@ -729,6 +801,31 @@ def desktop_tools() -> list[Tool]:
             requires="desktop",
         ),
         Tool(
+            name="desktop_move_window",
+            description=(
+                "Move and resize a window to exact screen coordinates (x, y, width, height) "
+                "using Win32. Use for arbitrary placement, custom splits or multi-monitor "
+                "layouts. Returns the resulting rectangle."
+            ),
+            args_model=MoveWindowArgs,
+            handler=_move_window,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_snap_window",
+            description=(
+                "Snap one window to the left/right/top/bottom half, a quadrant, center, "
+                "maximize, minimize or restore it using Win32 window positioning. Works on "
+                "the specified window regardless of focus; do not use win+arrow keys for "
+                "this. Returns the resulting rectangle and state."
+            ),
+            args_model=SnapWindowArgs,
+            handler=_snap_window,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
             name="desktop_tile_windows",
             description=(
                 "Place two distinct windows side by side (left/right) or stacked (top/bottom) "
@@ -831,16 +928,19 @@ def desktop_tools() -> list[Tool]:
         Tool(
             name="desktop_open_application",
             description=(
-                "Open a new window of an allowlisted Windows application: chrome, notepad, "
-                "explorer, calculator, paint or vscode (Visual Studio Code). Use this to open "
-                "apps instead of guessing keyboard shortcuts — Ctrl+Shift+N does not open VS "
-                "Code and acts on whatever app happens to be focused. The result includes "
-                "window_handle for the new window, which can be passed to desktop_tile_windows. "
-                "For Chrome, pass the profile directory to open that profile (for example "
-                "'Profile 3'); Chrome always opens a fresh window on the current virtual "
-                "desktop. Prefer browser_connect_profile when the task is about web pages: it "
-                "opens a fresh Chrome window through Windows first, then attaches Playwright "
-                "to the same profile."
+                "Open any installed Windows application by Start Menu name (e.g. 'Word', "
+                "'Excel', 'Spotify'), executable on PATH (e.g. 'winword.exe'), full path to "
+                "an .exe, or friendly alias (chrome, notepad, explorer, calculator, paint, "
+                "vscode). Use this to open apps instead of guessing keyboard shortcuts — "
+                "Ctrl+Shift+N does not open VS Code and acts on whatever app happens to be "
+                "focused. The result includes window_handle for the new window (when it can "
+                "be identified), which can be passed to desktop_tile_windows, "
+                "desktop_snap_window or desktop_move_window. For Chrome, pass the profile "
+                "directory to open that profile (for example 'Profile 3'); Chrome always "
+                "opens a fresh window on the current virtual desktop. Prefer "
+                "browser_connect_profile when the task is about web pages: it opens a fresh "
+                "Chrome window through Windows first, then attaches Playwright to the same "
+                "profile."
             ),
             args_model=OpenApplicationArgs,
             handler=_open_application,

@@ -46,6 +46,21 @@ class DesktopBackend(Protocol):
         gap: int = 0,
     ) -> list[WindowInfo]: ...
 
+    async def move_window(
+        self,
+        *,
+        title: str | None = None,
+        handle: int | None = None,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+    ) -> WindowInfo: ...
+
+    async def snap_window(
+        self, *, title: str | None = None, handle: int | None = None, position: str
+    ) -> WindowInfo: ...
+
     async def close_window(
         self, *, title: str | None = None, handle: int | None = None
     ) -> ActionOutcome: ...

@@ -47,17 +47,25 @@ Operating rules:
     open an application or a Chrome URL on the desktop. Never assume the
     configured profile is the right one; the browser observation shows which
     profile is connected.
-12. To open a new app window, call desktop_open_application (for example
-    app="vscode" or app="notepad"). Never use desktop_press_keys like ctrl+shift+n
-    to open an application — that acts on the currently focused app (in Chrome it
-    opens incognito, and it does not start VS Code). The tool result returns a
+12. To open any application, call desktop_open_application with a Start Menu
+    name ('Word', 'Excel', 'Spotify'), an executable on PATH ('winword.exe'), a
+    full .exe path, or an alias (chrome, notepad, explorer, calculator, paint,
+    vscode). Never use desktop_press_keys like ctrl+shift+n to open an
+    application — that acts on the currently focused app (in Chrome it opens
+    incognito, and it does not start VS Code). The tool result returns a
     window_handle; keep it for arranging windows.
-13. To put two windows side by side, call desktop_tile_windows(left=...,
-    right=..., layout="side_by_side") with their titles or handles. Never use
-    win+left / win+right Snap keys or drag coordinates for this: keyboard Snap
-    acts on the focused window and often moves the same window twice. Check that
-    the result has verified=true and both rectangles are as expected before
-    calling task_complete.
+13. To place windows side by side, call desktop_tile_windows(left=..., right=...,
+    layout="side_by_side") with their titles or handles. To snap/move one window,
+    use desktop_snap_window (left/right/top/bottom/quadrant/center/maximize/
+    minimize/restore) or desktop_move_window (exact x, y, width, height); never
+    use win+left / win+right Snap keys or drag coordinates for this: keyboard
+    Snap acts on the focused window and often moves the same window twice. Check
+    that the result rectangles are as expected (tile result has verified=true)
+    before calling task_complete.
+14. Any application's GUI can be driven with desktop_focus_window,
+    desktop_list_windows, desktop_ui_tree, desktop_click, desktop_type_text,
+    desktop_press_keys, desktop_scroll, desktop_drag and desktop_screenshot.
+    Observe with desktop_ui_tree or desktop_screenshot after each action.
 
 Environment:
 - OS: Windows 11, local interactive session (no administrator privileges)

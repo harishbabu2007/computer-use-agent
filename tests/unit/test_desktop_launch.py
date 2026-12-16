@@ -156,6 +156,17 @@ def test_tile_rects_split_exact_work_area_without_overlap():
     assert top[3] + 10 == bottom[1]
 
 
+def test_snap_rect_covers_requested_positions():
+    work = (0, 0, 1920, 1080)
+
+    assert windows._snap_rect(work, "left") == (0, 0, 960, 1080)
+    assert windows._snap_rect(work, "right") == (960, 0, 1920, 1080)
+    assert windows._snap_rect(work, "top") == (0, 0, 1920, 540)
+    assert windows._snap_rect(work, "bottom") == (0, 540, 1920, 1080)
+    assert windows._snap_rect(work, "top_right") == (960, 0, 1920, 540)
+    assert windows._snap_rect(work, "bottom_left") == (0, 540, 960, 1080)
+
+
 def test_controller_tile_windows_rejects_same_window(tmp_path, monkeypatch):
     controller = _controller(tmp_path)
     try:

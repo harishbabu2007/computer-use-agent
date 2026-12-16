@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 
 from computer.base import DesktopBackend
 from computer.desktop import apps, keyboard, mouse, screenshot, virtual_desktop, windows
@@ -80,6 +81,23 @@ class DesktopController(DesktopBackend):
             layout,
             gap,
         )
+
+    async def move_window(
+        self,
+        *,
+        title: str | None = None,
+        handle: int | None = None,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+    ) -> WindowInfo:
+        return await self._worker.run(self._move_window, title, handle, x, y, width, height)
+
+    async def snap_window(
+        self, *, title: str | None = None, handle: int | None = None, position: str
+    ) -> WindowInfo:
+        return await self._worker.run(self._snap_window, title, handle, position)
 
     async def close_window(
         self, *, title: str | None = None, handle: int | None = None
@@ -165,7 +183,7 @@ class DesktopController(DesktopBackend):
     def _open_application(
         self, app: str, profile: str | None, url: str | None
     ) -> LaunchedApplication:
-        is_chrome = (app or "").strip().lower() == "chrome"
+        is_chrome = apps.is_chrome_application(app)
         before: set[int] | None = None
         before_app_handles: set[int] | None = None
         if is_chrome:
@@ -220,14 +238,20 @@ class DesktopController(DesktopBackend):
         for info in candidates:
             if launched.pid is not None and info.pid == launched.pid:
                 return info
-        processes, title_hints = _APP_WINDOW_HINTS.get(launched.app, (frozenset(), ()))
+        processes, title_hints = _APP_WINDOW_HINTS.get(launched.app.casefold(), (frozenset(), ()))
         process_names = {name.casefold() for name in processes}
+        executable_name = Path(launched.executable).name.casefold()
+        if executable_name:
+            process_names.add(executable_name)
+        hints = [hint.casefold() for hint in title_hints]
+        if len(launched.app.strip()) >= 3:
+            hints.append(launched.app.strip().casefold())
         for info in candidates:
             if info.process and info.process.casefold() in process_names:
                 return info
         for info in candidates:
             title = info.title.casefold()
-            if any(hint in title for hint in title_hints):
+            if any(hint in title for hint in hints):
                 return info
         return None
 
@@ -255,6 +279,14 @@ class DesktopController(DesktopBackend):
             current = windows.list_windows(include_minimized=True)
         except Exception:
             current = []
+        new_final = [
+            info for info in current if info.handle is not None and info.handle not in before
+        ]
+        match = self._pick_app_window(new_final, launched)
+        if match is not None:
+            return match, True
+        if len(new_final) == 1:
+            return new_final[0], True
         return self._pick_app_window(current, launched), False
 
     def _place_new_app_window(
@@ -371,6 +403,22 @@ class DesktopController(DesktopBackend):
                 "left and right resolve to the same window; choose two different windows",
             )
         return windows.tile_windows(left, right, layout=layout, gap=gap)
+
+    def _move_window(
+        self,
+        title: str | None,
+        handle: int | None,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+    ) -> WindowInfo:
+        hwnd = windows.find_window(title=title, handle=handle)
+        return windows.move_window(hwnd, x=x, y=y, width=width, height=height)
+
+    def _snap_window(self, title: str | None, handle: int | None, position: str) -> WindowInfo:
+        hwnd = windows.find_window(title=title, handle=handle)
+        return windows.snap_window(hwnd, position=position)
 
     def _close(self, title: str | None, handle: int | None) -> ActionOutcome:
         hwnd = windows.find_window(title=title, handle=handle)

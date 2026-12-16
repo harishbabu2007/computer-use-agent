@@ -188,16 +188,24 @@ extension mode is the default and the only one that sees your normal sessions.
    the newly created window handle, moves **only that new window** to your
    current virtual desktop (pyvda/Win32) and focuses it before Playwright
    attaches. Existing Chrome windows on other desktops are never
-   moved, reused or closed. `desktop_open_application` exposes the same
-   launcher for Chrome, Notepad, Explorer, Calculator, Paint and Visual Studio
-   Code (`vscode`, always started with `--new-window`); there is no shell and no
-   free-form command line. Newly opened apps are waited on for up to
-   `APP_WINDOW_TIMEOUT_S` and their window handle is returned. Use
-   `desktop_tile_windows` to place two distinct windows side by side or stacked;
-   it repositions them directly with Win32 instead of relying on focused Snap
-   key presses. Windows APIs own app/window lifecycle; Playwright is still
-   required for the page DOM because Chrome does not expose web-page content
-   through Windows UI Automation.
+   moved, reused or closed. `desktop_open_application` opens **any installed
+   application** by Start Menu name (for example `Word`, `Excel`, `Spotify`),
+   executable on `PATH` (`winword.exe`), full `.exe` path, or friendly alias
+   (`chrome`, `notepad`, `explorer`, `calculator`, `paint`, `vscode`). There is
+   still no shell and no free-form command line: apps are started with an
+   argument vector, never through `cmd /c`. Newly opened apps are waited on for
+   up to `APP_WINDOW_TIMEOUT_S` and their window handle is returned. Use
+   `desktop_tile_windows` to place two distinct windows side by side or stacked,
+   `desktop_snap_window` to snap one window to a half/quadrant/center or
+   maximize/minimize/restore it, and `desktop_move_window` for exact pixel
+   coordinates. These call Win32 window positioning directly instead of relying
+   on focused Snap key presses, so they act on the named window. Once a window
+   is open, its GUI is controlled through `desktop_focus_window`,
+   `desktop_ui_tree`, `desktop_click`, `desktop_type_text`,
+   `desktop_press_keys`, `desktop_drag`, `desktop_scroll` and
+   `desktop_screenshot`. Windows APIs own app/window lifecycle; Playwright is
+   still required for the page DOM because Chrome does not expose web-page
+   content through Windows UI Automation.
 5. The connection opens a Playwright "connect" tab in that profile. Select the
    tabs to share and approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S`
    (default 120 s).
@@ -545,6 +553,10 @@ actions should be refused outright.
 - OCR is optional (`uv sync --extra ocr` on Windows) and off by default.
 - The model can still misjudge a page. Confirmation prompts, dry-run mode and
   the emergency hotkey are the guardrails; review risky steps.
+- `desktop_open_application` can start any installed program (including
+  terminals or store apps) by name or path. It never passes text through a
+  shell, but treat arbitrary app launching and typing as real desktop actions
+  under your normal user privileges.
 - Real-provider tests and extension mode need accounts, keys and the Chrome
   extension; they are intentionally opt-in.
 
