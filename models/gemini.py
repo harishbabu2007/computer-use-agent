@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import json
 import logging
 import time
 import uuid
@@ -36,6 +35,10 @@ from models.schemas import (
 from models.streaming import with_idle_timeout
 
 log = logging.getLogger("agent.models.gemini")
+
+# Documented Gemini 3 placeholder for functionCall parts that were not produced
+# by Gemini itself (for example tool calls made by FreeLLMAPI).
+_UNSIGNED_CALL_SIGNATURE = b"skip_thought_signature_validator"
 
 
 class GeminiProvider(BaseModelProvider):
@@ -63,20 +66,21 @@ class GeminiProvider(BaseModelProvider):
     def _to_contents(self, messages: list[ModelMessage]) -> list[types.Content]:
         """Map provider-neutral history onto Gemini contents.
 
-        Gemini 3 rejects any function-call part that lacks the thought signature
-        it issued. Tool calls made by another provider (for example FreeLLMAPI)
-        have no such signature, so their calls *and* results are replayed as
-        plain text instead of native functionCall/functionResponse parts.
+        Gemini 3 rejects function-call parts without a thought signature. Tool
+        calls made by another provider (for example FreeLLMAPI) carry no
+        signature, so we replay them as native functionCall/functionResponse
+        parts with Google's documented ``skip_thought_signature_validator``
+        placeholder. Replaying them as plain assistant text made Gemini imitate
+        that wording as a fake final answer instead of calling a tool.
         """
         contents: list[types.Content] = []
-        signed_call_ids: set[str] = set()
-        unsigned_call_ids: set[str] = set()
+        native_call_ids: set[str] = set()
         for message in messages:
             if message.role == "system":
                 continue  # system_instruction is set on the config
             if message.role == "tool" and message.tool_result is not None:
                 result = message.tool_result
-                if result.tool_call_id in signed_call_ids:
+                if result.tool_call_id in native_call_ids:
                     contents.append(
                         types.Content(
                             role="user",
@@ -89,17 +93,17 @@ class GeminiProvider(BaseModelProvider):
                         )
                     )
                 else:
-                    label = (
-                        "earlier tool call"
-                        if result.tool_call_id in unsigned_call_ids
-                        else "tool call from earlier context"
-                    )
+                    # An orphan result with no reconstructed call cannot be a
+                    # native functionResponse; keep it as plain user context.
                     contents.append(
                         types.Content(
                             role="user",
                             parts=[
                                 types.Part.from_text(
-                                    text=f"Result of {label} '{result.name}': {result.content}"
+                                    text=(
+                                        "Tool result from earlier context for "
+                                        f"'{result.name}': {result.content}"
+                                    )
                                 )
                             ],
                         )
@@ -111,22 +115,23 @@ class GeminiProvider(BaseModelProvider):
                     parts.append(types.Part.from_text(text=block.text))
                 elif getattr(block, "type", None) == "image":
                     parts.append(types.Part.from_bytes(data=block.data, mime_type=block.mime_type))
-            unsigned_notes: list[str] = []
-            for call in message.tool_calls:
-                if call.signature is None:
-                    unsigned_call_ids.add(call.id)
-                    arguments = json.dumps(call.arguments, ensure_ascii=False, sort_keys=True)
-                    unsigned_notes.append(f"Called tool '{call.name}' with arguments {arguments}.")
-                    continue
-                signed_call_ids.add(call.id)
+            calls = list(message.tool_calls)
+            has_signed_call = any(call.signature for call in calls)
+            dummy_assigned = False
+            for call in calls:
+                native_call_ids.add(call.id)
+                signature = _decode_signature(call.signature)
+                if signature is None and not has_signed_call and not dummy_assigned:
+                    # First call in a foreign tool-call step needs a placeholder
+                    # signature; parallel siblings may stay unsigned.
+                    signature = _UNSIGNED_CALL_SIGNATURE
+                    dummy_assigned = True
                 parts.append(
                     types.Part(
                         function_call=types.FunctionCall(name=call.name, args=call.arguments),
-                        thought_signature=_decode_signature(call.signature),
+                        thought_signature=signature,
                     )
                 )
-            if unsigned_notes:
-                parts.append(types.Part.from_text(text="\n".join(unsigned_notes)))
             if not parts:
                 continue
             contents.append(

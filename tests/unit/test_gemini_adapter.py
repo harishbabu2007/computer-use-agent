@@ -67,7 +67,7 @@ def test_assistant_tool_call_is_resent_with_its_signature(tmp_path):
     assert part.thought_signature == b"sig-bytes"
 
 
-def test_unsigned_foreign_tool_call_is_replayed_as_text(tmp_path):
+def test_unsigned_foreign_tool_call_is_replayed_with_dummy_signature(tmp_path):
     provider = _provider(tmp_path)
     call = ToolCall(
         id="freellmapi-call-1",
@@ -92,12 +92,48 @@ def test_unsigned_foreign_tool_call_is_replayed_as_text(tmp_path):
     assert len(contents) == 3
     assistant = contents[1]
     assert assistant.role == "model"
-    assert all(part.function_call is None for part in assistant.parts)
-    assert "browser_connect_profile" in "".join(part.text or "" for part in assistant.parts)
+    part = assistant.parts[0]
+    assert part.function_call is not None
+    assert part.function_call.name == "browser_connect_profile"
+    assert part.function_call.args == {"profile": "Profile 3"}
+    assert part.thought_signature == b"skip_thought_signature_validator"
+    # History must not contain assistant text that a model could imitate as a
+    # fake final answer (the earlier bug produced "Called tool ...").
+    assert all(not (item.text or "").strip() for item in assistant.parts)
     result = contents[2]
     assert result.role == "user"
-    assert all(part.function_response is None for part in result.parts)
-    assert "OK switched" in "".join(part.text or "" for part in result.parts)
+    assert result.parts[0].function_response is not None
+    assert result.parts[0].function_response.name == "browser_connect_profile"
+    assert result.parts[0].function_response.response == {"result": "OK switched"}
+
+
+def test_parallel_foreign_tool_calls_only_sign_the_first_part(tmp_path):
+    provider = _provider(tmp_path)
+    calls = [
+        ToolCall(id="c1", name="desktop_wait", arguments={"seconds": 1}),
+        ToolCall(id="c2", name="browser_snapshot", arguments={}),
+    ]
+    messages = [
+        ModelMessage(role="assistant", tool_calls=calls),
+        ModelMessage(
+            role="tool",
+            tool_result=ToolResultMessage(tool_call_id="c1", name="desktop_wait", content="waited"),
+        ),
+        ModelMessage(
+            role="tool",
+            tool_result=ToolResultMessage(
+                tool_call_id="c2", name="browser_snapshot", content="page"
+            ),
+        ),
+    ]
+
+    contents = provider._to_contents(messages)
+
+    assert len(contents) == 3
+    assert contents[0].parts[0].thought_signature == b"skip_thought_signature_validator"
+    assert contents[0].parts[1].thought_signature is None
+    assert contents[1].parts[0].function_response.name == "desktop_wait"
+    assert contents[2].parts[0].function_response.name == "browser_snapshot"
 
 
 def test_signed_gemini_tool_call_keeps_native_function_parts(tmp_path):
