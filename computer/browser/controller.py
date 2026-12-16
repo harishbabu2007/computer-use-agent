@@ -38,7 +38,7 @@ from computer.types import (
     MouseButton,
     ScreenCapture,
 )
-from config.defaults import BROWSER_SETTLE_MS
+from config.defaults import BROWSER_SETTLE_MS, CHROME_EXTENSION_ID
 from config.settings import ChromeMode, Settings, VisionMode
 from logsetup.redaction import redact
 
@@ -452,6 +452,30 @@ class BrowserController(BrowserBackend):
             endpoint += "?" + urlencode(params, quote_via=quote, safe="")
         return endpoint
 
+    @staticmethod
+    def _extension_state(info: ChromeInfo, profile: str) -> str:
+        probe = getattr(info, "extension_state", None)
+        if callable(probe):
+            return str(probe(profile))
+        installed = getattr(info, "extension_installed", None)
+        if callable(installed):
+            return "enabled" if installed(profile) else "missing"
+        return "unknown"
+
+    @staticmethod
+    def _extension_problem(state: str, profile: str) -> str:
+        if state == "disabled":
+            return (
+                f"the Playwright Extension is installed but disabled in Chrome profile "
+                f"'{profile}'. Open chrome://extensions in that profile, enable it, then retry."
+            )
+        return (
+            f"the Playwright Extension ({CHROME_EXTENSION_ID}) is not installed in Chrome "
+            f"profile '{profile}', so Chrome blocks the connect page. Install it from the Chrome "
+            f"Web Store while that profile is active, then retry. 'computer-use-agent doctor' "
+            f"lists profiles and extension status."
+        )
+
     def _extension_headers(self) -> dict[str, str]:
         headers = {
             "x-playwright-extension-client-name": _CLIENT_NAME,
@@ -473,14 +497,16 @@ class BrowserController(BrowserBackend):
                 BackendErrorKind.UNAVAILABLE,
                 "real Google Chrome is required but was not found: " + info.detail,
             )
-        profile = self.settings.chrome_profile_dir or "Default"
-        installed = getattr(info, "extension_installed", None)
-        if callable(installed) and not installed(profile):
-            log.warning(
-                "Playwright Extension does not appear to be installed in profile '%s'; "
-                "attempting the connection anyway",
-                profile,
+        profile = (self.settings.chrome_profile_dir or "Default").strip() or "Default"
+        state = self._extension_state(info, profile)
+        if state in {"missing", "disabled"}:
+            raise _to_backend(
+                BackendErrorKind.UNAVAILABLE,
+                self._extension_problem(state, profile),
+                detail={"profile": profile, "extension_state": state},
             )
+        if state != "enabled":  # pragma: no cover - probes without the new API
+            log.warning("could not verify the Playwright Extension in profile '%s'", profile)
         endpoint = self._extension_endpoint(info)
         log.info("connecting to Chrome profile '%s' via the Playwright Extension", profile)
         browser = await self._playwright.chromium.connect_over_cdp(

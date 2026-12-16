@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from rich.console import Console
 from rich.table import Table
 
-from config.settings import Settings
+from config.settings import ChromeMode, Settings
 
 
 @dataclass(slots=True)
@@ -93,7 +93,7 @@ def run_checks(settings: Settings) -> list[Check]:
 
 
 def _windows_checks(settings: Settings) -> list[Check]:
-    from computer.chrome_detect import detect_chrome
+    from computer.chrome_detect import detect_chrome, extension_status
     from computer.desktop.probe import probe_desktop
 
     checks: list[Check] = []
@@ -116,20 +116,14 @@ def _windows_checks(settings: Settings) -> list[Check]:
     if not chrome.ok:
         checks.append(Check("Chrome", "fail", chrome.detail))
     else:
-        ext = chrome.extension_installed(settings.chrome_profile_dir)
-        checks.append(
-            Check(
-                "Chrome",
-                "ok" if ext or settings.chrome_connection_mode != "extension" else "warn",
-                chrome.detail
-                + (
-                    f"; Playwright Extension installed in '{settings.chrome_profile_dir}'"
-                    if ext
-                    else f"; Playwright Extension NOT installed in '{settings.chrome_profile_dir}'"
-                    " (required for extension mode)"
-                ),
-            )
-        )
+        usable, extension_detail = extension_status(chrome, settings.chrome_profile_dir)
+        if usable:
+            status = "ok"
+        elif settings.chrome_connection_mode == ChromeMode.EXTENSION:
+            status = "warn"
+        else:
+            status = "ok"
+        checks.append(Check("Chrome", status, f"{chrome.detail}; {extension_detail}"))
     return checks
 
 

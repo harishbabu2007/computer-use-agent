@@ -34,14 +34,15 @@ class ChromeInfo:
             return None
         return self.user_data_dir / (profile or "Default")
 
-    def extension_installed(self, profile: str = "Default") -> bool:
-        """True when the Playwright Extension is present in that profile."""
+    def extension_state(self, profile: str = "Default") -> str:
+        """'enabled', 'disabled' or 'missing' for the Playwright Extension."""
         base = self.profile_path(profile)
         if base is None:
-            return False
+            return "missing"
         extension_dir = base / "Extensions" / CHROME_EXTENSION_ID
         if extension_dir.is_dir():
-            return True
+            return "disabled" if _extension_disabled(base) else "enabled"
+        # A store install can be recorded in Preferences before its files land.
         for name in ("Secure Preferences", "Preferences"):
             prefs = base / name
             if not prefs.is_file():
@@ -51,8 +52,37 @@ class ChromeInfo:
             except OSError:
                 continue
             if CHROME_EXTENSION_ID in text:
-                return True
-        return False
+                return "disabled" if _extension_disabled(base) else "enabled"
+        return "missing"
+
+    def extension_installed(self, profile: str = "Default") -> bool:
+        """True when the Playwright Extension is present in that profile."""
+        return self.extension_state(profile) != "missing"
+
+
+def _extension_disabled(base: Path) -> bool:
+    """Best-effort read of Chrome's stored extension state (0 = disabled)."""
+    for name in ("Secure Preferences", "Preferences"):
+        prefs = base / name
+        if not prefs.is_file():
+            continue
+        try:
+            payload = json.loads(prefs.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        extensions = payload.get("extensions")
+        settings = extensions.get("settings") if isinstance(extensions, dict) else None
+        entry = settings.get(CHROME_EXTENSION_ID) if isinstance(settings, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("disable_reasons"):
+            return True
+        state = entry.get("state")
+        if isinstance(state, int):
+            return state == 0
+    return False
 
 
 def _chrome_running() -> bool:
@@ -159,16 +189,22 @@ def detect_chrome(
 
 
 def extension_status(info: ChromeInfo, profile: str) -> tuple[bool, str]:
-    """(installed, human-readable status) for the Playwright browser extension."""
+    """(usable, human-readable status) for the Playwright browser extension."""
     if not info.ok:
         return False, "Chrome not detected"
     if not info.profile_path(profile):
         return False, f"profile '{profile}' not found"
-    if info.extension_installed(profile):
-        return True, f"Playwright Extension installed in '{profile}'"
+    state = info.extension_state(profile)
+    if state == "enabled":
+        return True, f"Playwright Extension enabled in '{profile}'"
+    if state == "disabled":
+        return False, (
+            f"Playwright Extension is installed but DISABLED in '{profile}'. "
+            "Enable it at chrome://extensions."
+        )
     return False, (
         f"Playwright Extension missing from '{profile}'. Install it from the Chrome Web Store "
-        f"(id {CHROME_EXTENSION_ID}) and pin it once."
+        f"(id {CHROME_EXTENSION_ID}) while that profile is active."
     )
 
 

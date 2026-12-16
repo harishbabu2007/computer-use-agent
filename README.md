@@ -437,6 +437,13 @@ module; the tool registry never imports the orchestrator.
 `CHROME_PROFILE_DIR`. `doctor` prints the profiles found and whether the
 extension is present. Chrome must be running for extension mode.
 
+**Chrome shows `mmlmfjhmonkocbjadbfplnigmagldckm is blocked`** — Playwright
+asked Chrome to open the extension's `connect.html`, but that profile has no
+enabled Playwright Extension, so Chrome refuses `chrome-extension://` pages.
+Install the extension while the configured profile is active (or enable it at
+`chrome://extensions`), then retry; close the dead tab. The agent checks this
+before connecting and reports it instead of opening that page.
+
 **Connection hangs on the approval page** — approve the tab selection in Chrome
 within `CHROME_CONNECT_TIMEOUT_S`, or create an extension token and set
 `PLAYWRIGHT_EXTENSION_TOKEN`.

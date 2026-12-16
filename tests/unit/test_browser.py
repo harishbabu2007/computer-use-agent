@@ -236,8 +236,23 @@ def make_jpeg() -> bytes:
     return buffer.getvalue()
 
 
-def chrome_info(*, ok: bool = True) -> ChromeInfo:
-    return ChromeInfo(
+class FakeChromeInfo(ChromeInfo):
+    """ChromeInfo with a scriptable extension probe (no real file system)."""
+
+    def __init__(self, extension_state: str = "enabled", **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.fake_extension_state = extension_state
+
+    def extension_state(self, profile: str = "Default") -> str:
+        return self.fake_extension_state
+
+    def extension_installed(self, profile: str = "Default") -> bool:
+        return self.fake_extension_state != "missing"
+
+
+def chrome_info(*, ok: bool = True, extension_state: str = "enabled") -> FakeChromeInfo:
+    return FakeChromeInfo(
+        extension_state=extension_state,
         ok=ok,
         detail="fake Chrome" if ok else "chrome.exe not found",
         executable=Path("C:/Program Files/Google/Chrome/Application/chrome.exe") if ok else None,
@@ -260,6 +275,7 @@ def build(
     chromium: FakeChromium,
     *,
     info: ChromeInfo | None = None,
+    extension_state: str = "enabled",
     **overrides: Any,
 ) -> tuple[BrowserController, FakePlaywright]:
     settings = make_settings(tmp_path, **overrides)
@@ -267,7 +283,7 @@ def build(
     controller = BrowserController(
         settings,
         playwright_factory=factory_for(playwright),
-        chrome_probe=lambda **_: info or chrome_info(),
+        chrome_probe=lambda **_: info or chrome_info(extension_state=extension_state),
     )
     return controller, playwright
 
@@ -384,6 +400,37 @@ async def test_all_strategies_failing_reports_each_one(tmp_path):
     message = str(excinfo.value)
     assert "extension" in message and "cdp" in message and "launch" in message
     assert playwright.stopped
+
+
+async def test_missing_extension_fails_fast_without_opening_the_connect_page(tmp_path):
+    chromium = FakeChromium(
+        connect_errors=[RuntimeError("no cdp")],
+        launch_error=RuntimeError("cannot launch"),
+    )
+    controller, _ = build(tmp_path, chromium, extension_state="missing")
+
+    with pytest.raises(BackendError) as excinfo:
+        await controller.start()
+
+    message = str(excinfo.value)
+    assert "not installed" in message
+    assert "mmlmfjhmonkocbjadbfplnigmagldckm" in message
+    assert all("extension://" not in call["endpoint"] for call in chromium.connect_calls)
+
+
+async def test_disabled_extension_reports_how_to_enable_it(tmp_path):
+    chromium = FakeChromium(
+        connect_errors=[RuntimeError("no cdp")],
+        launch_error=RuntimeError("cannot launch"),
+    )
+    controller, _ = build(tmp_path, chromium, extension_state="disabled")
+
+    with pytest.raises(BackendError) as excinfo:
+        await controller.start()
+
+    message = str(excinfo.value)
+    assert "disabled" in message
+    assert "chrome://extensions" in message
 
 
 async def test_launch_mode_uses_real_chrome_and_owns_the_context(tmp_path):
