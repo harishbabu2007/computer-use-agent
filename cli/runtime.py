@@ -104,7 +104,10 @@ def _build_browser(settings: Settings, desktop: Any) -> Any:
             opener = getattr(desktop, "open_application", None)
             if opener is not None:
                 await opener(app="chrome", profile=profile)
-                for _ in range(20):
+                # A forwarded launch is executed by the existing Chrome process,
+                # whose command line does not change. Poll briefly as a fast path
+                # for a cold start, then continue either way.
+                for _ in range(8):
                     if profile in running_profile_directories():
                         break
                     await asyncio.sleep(0.25)
