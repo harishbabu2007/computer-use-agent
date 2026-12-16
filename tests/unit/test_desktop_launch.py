@@ -167,6 +167,27 @@ def test_snap_rect_covers_requested_positions():
     assert windows._snap_rect(work, "bottom_left") == (0, 540, 960, 1080)
 
 
+def test_place_window_does_not_call_missing_win32gui_IsZoomed(monkeypatch):
+    calls: dict[str, object] = {}
+    fake_gui = SimpleNamespace(
+        IsIconic=lambda hwnd: False,
+        ShowWindow=lambda hwnd, cmd: calls.setdefault("show", (hwnd, cmd)),
+        GetWindowRect=lambda hwnd: (10, 10, 500, 400),
+        SetWindowPos=lambda *args: calls.setdefault("pos", args),
+        error=OSError,
+    )
+    fake_user32 = SimpleNamespace(IsZoomed=lambda hwnd: 1)
+    fake_ctypes = SimpleNamespace(windll=SimpleNamespace(user32=fake_user32))
+    monkeypatch.setattr(windows, "win32gui", fake_gui)
+    monkeypatch.setattr(windows, "ctypes", fake_ctypes)
+    monkeypatch.setattr(windows.time, "sleep", lambda seconds: None)
+
+    windows._place_window(55, (0, 0, 960, 1080))
+
+    assert calls["show"] == (55, windows.win32con.SW_RESTORE)
+    assert calls["pos"][0] == 55
+
+
 def test_controller_tile_windows_rejects_same_window(tmp_path, monkeypatch):
     controller = _controller(tmp_path)
     try:

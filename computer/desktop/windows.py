@@ -255,6 +255,17 @@ def _monitor_work_area(hwnd: int) -> tuple[int, int, int, int]:
     return (0, 0, width, height)
 
 
+def _is_zoomed(hwnd: int) -> bool:
+    """True when the window is maximized.
+
+    ``win32gui`` does not expose ``IsZoomed``, so call user32 directly.
+    """
+    try:
+        return bool(ctypes.windll.user32.IsZoomed(wintypes.HWND(hwnd)))
+    except (AttributeError, OSError):
+        return False
+
+
 def _tile_rects(
     work: tuple[int, int, int, int], layout: str, gap: int = 0
 ) -> list[tuple[int, int, int, int]]:
@@ -273,7 +284,7 @@ def _tile_rects(
 def _place_window(hwnd: int, target: tuple[int, int, int, int]) -> None:
     x1, y1, x2, y2 = target
     try:
-        if win32gui.IsIconic(hwnd) or win32gui.IsZoomed(hwnd):
+        if win32gui.IsIconic(hwnd) or _is_zoomed(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
             time.sleep(0.1)
         outer = win32gui.GetWindowRect(hwnd)
@@ -396,7 +407,7 @@ def snap_window(hwnd: int, *, position: str) -> WindowInfo:
     if not win32gui.IsWindow(hwnd):
         raise BackendError(BackendErrorKind.NOT_FOUND, f"window handle {hwnd} no longer exists")
     if position == "restore":
-        if win32gui.IsIconic(hwnd) or win32gui.IsZoomed(hwnd):
+        if win32gui.IsIconic(hwnd) or _is_zoomed(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.1)
         return describe_window(hwnd)
@@ -411,7 +422,7 @@ def snap_window(hwnd: int, *, position: str) -> WindowInfo:
 
     work = _monitor_work_area(hwnd)
     if position == "center":
-        if win32gui.IsIconic(hwnd) or win32gui.IsZoomed(hwnd):
+        if win32gui.IsIconic(hwnd) or _is_zoomed(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
             time.sleep(0.1)
         left, top, right, bottom = work
