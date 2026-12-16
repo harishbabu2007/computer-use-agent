@@ -39,6 +39,11 @@ log = logging.getLogger("agent.models.router")
 
 Clock = Callable[[], float]
 
+# A single timeout benches a provider only briefly. Long cooldowns with two
+# failing providers used to leave the router with zero candidates ("empty
+# response"); recovered providers should also become eligible again quickly.
+TIMEOUT_COOLDOWN_S = 20.0
+
 
 class AllProvidersFailed(RuntimeError):
     """Every eligible provider failed for one request."""
@@ -166,6 +171,40 @@ class ModelRouter:
             )
         return selected
 
+    def _last_resort_candidates(self, request: ModelRequest) -> list[str]:
+        """Pick one cooling provider when every capable provider is benched.
+
+        Returning no candidates at all makes the agent abort with an empty
+        response. Trying the provider whose cooldown expires soonest is always
+        better: it may have recovered, and a real provider error is actionable.
+        """
+        now = self._clock()
+        ordered = self._policy.candidates(request.task_type.value)
+        for name in self._providers:
+            if name not in ordered:
+                ordered = (*ordered, name)
+
+        capable: list[tuple[float, int, str]] = []
+        for index, name in enumerate(ordered):
+            provider = self._providers.get(name)
+            if provider is None:
+                continue
+            ok, _ = provider.capabilities.satisfies(request)
+            if not ok:
+                continue
+            tracker = self._health[name]
+            if tracker.cooldown_until > now:
+                capable.append((tracker.cooldown_until, index, name))
+        if not capable:
+            return []
+        capable.sort()
+        chosen = capable[0][2]
+        log.debug(
+            "all capable providers are cooling down; trying %s as last resort",
+            chosen,
+        )
+        return [chosen]
+
     # --- non-streaming ----------------------------------------------------
     async def generate(
         self,
@@ -176,8 +215,9 @@ class ModelRouter:
     ) -> ModelResponse:
         errors: list[ProviderError] = []
         unavailable: set[str] = set()
+        order = self.candidates(request) or self._last_resort_candidates(request)
 
-        for name in self.candidates(request):
+        for name in order:
             if name in unavailable:
                 continue
             provider = self._providers[name]
@@ -260,8 +300,21 @@ class ModelRouter:
         """Stream deltas, falling back only while nothing has been emitted yet."""
         errors: list[ProviderError] = []
         emitted = False
+        order = self.candidates(request) or self._last_resort_candidates(request)
+        if not order:
+            reasons = [
+                ProviderError(
+                    ErrorKind.UNSUPPORTED_CAPABILITY
+                    if "cooling" not in item.reason and item.reason != "not configured"
+                    else ErrorKind.UNKNOWN,
+                    item.reason,
+                    provider=item.provider,
+                )
+                for item in self._last_skipped
+            ]
+            raise AllProvidersFailed(request.task_type.value, reasons)
 
-        for name in self.candidates(request):
+        for name in order:
             provider = self._providers[name]
             started = time.perf_counter()
             first_event = True
@@ -392,10 +445,9 @@ class ModelRouter:
         tracker = self._health[name]
         retry_after = error.retry_after_s
         if error.kind is ErrorKind.TIMEOUT and retry_after is None:
-            # A request that never answered is the worst kind of stall: skip
-            # this provider for a while instead of paying the timeout again on
-            # the next turn.
-            retry_after = 60.0
+            # Bench a stalling provider briefly so the next turn prefers the
+            # other one, without keeping it out for long after it recovers.
+            retry_after = TIMEOUT_COOLDOWN_S
         tracker.record_failure(error.kind.value, error.message, self._clock(), retry_after)
         if (
             error.kind is ErrorKind.QUOTA_EXHAUSTED

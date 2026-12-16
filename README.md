@@ -470,14 +470,20 @@ before connecting and reports it instead of opening that page.
 within `CHROME_CONNECT_TIMEOUT_S`, or create an extension token and set
 `PLAYWRIGHT_EXTENSION_TOKEN`.
 
-**A task goes silent for a long time** — FreeLLMAPI must produce its first
-stream event within `FREELLMAPI_FIRST_EVENT_TIMEOUT_S` (default 12 s); if it
-does not, the router falls back to Gemini immediately and cools FreeLLMAPI down
-for a minute so later turns do not stall again. For streams that have started,
-gaps between chunks are cut off after `MODEL_STREAM_IDLE_TIMEOUT_S` (default
-30 s); the first Gemini chunk is allowed up to `MODEL_REQUEST_TIMEOUT_S` because
-large tool prompts can take time to think. Look for `timed out` or
-`stream sent no data` in `logs/agent.jsonl`.
+**A task goes silent or aborts with "empty response"** — FreeLLMAPI must produce
+its first stream event within `FREELLMAPI_FIRST_EVENT_TIMEOUT_S` (default 25 s,
+enough for the gateway's own upstream failover); if it does not, the router
+falls back to Gemini and benches FreeLLMAPI for 20 s. If every capable provider
+is cooling down, the router still tries the one whose cooldown ends soonest
+rather than returning an empty response. For streams that have started, gaps
+between chunks are cut off after `MODEL_STREAM_IDLE_TIMEOUT_S` (default 30 s);
+the first Gemini chunk is allowed up to `MODEL_REQUEST_TIMEOUT_S` because large
+tool prompts can take time to think. Look for `timed out` or `stream sent no
+data` in `logs/agent.jsonl`.
+
+FreeLLMAPI token quota is unrelated to these timeouts: the local gateway routes
+through free upstream models whose own keys can be rate-limited or slow, and
+its failover between upstreams sometimes takes longer than the client timeout.
 
 **Chrome uses the wrong profile or opens on another desktop** — when the task
 names a profile, the agent passes it to `browser_connect_profile`, which always
@@ -503,8 +509,9 @@ page content outside UIA; use the `browser_*` tools for web pages.
 the observation. Prefer element ids / snapshot refs over raw coordinates.
 
 **Provider errors / fallback churn** — `doctor --online` probes both providers.
-Repeated failures put a provider on a short cooldown; the router then uses the
-other provider.
+A timeout puts a provider on a 20 s cooldown; while it cools the router prefers
+the other provider, and when no provider is eligible it retries the soonest one
+as a last resort.
 
 **A task keeps asking for confirmation** — that is the safety gate. Use
 `SAFETY_MODE=always` for maximum prompting, or `never` for unattended runs where

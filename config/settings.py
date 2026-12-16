@@ -58,7 +58,7 @@ class Settings(BaseSettings):
     freellmapi_timeout_s: float = 60.0
     # Local gateway should start streaming quickly; a stuck request fails over
     # to Gemini instead of blocking the turn for a full minute.
-    freellmapi_first_event_timeout_s: float = Field(default=12.0, gt=0)
+    freellmapi_first_event_timeout_s: float = Field(default=25.0, gt=0)
 
     # --- Gemini -----------------------------------------------------------
     gemini_api_key: SecretStr = Field(min_length=1)

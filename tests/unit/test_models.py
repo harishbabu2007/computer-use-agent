@@ -287,28 +287,76 @@ async def test_failure_puts_provider_on_cooldown(tmp_path):
             ErrorKind.RATE_LIMIT, "slow down", provider="freellmapi", retry_after_s=30.0
         ),
     )
-    router = ModelRouter({"freellmapi": flaky}, settings=_settings(tmp_path), clock=clock)
+    backup = FakeProvider("gemini")
+    router = ModelRouter(
+        {"freellmapi": flaky, "gemini": backup},
+        settings=_settings(tmp_path),
+        clock=clock,
+    )
     request = ModelRequest(
-        task_type=TaskType.SUMMARIZATION,
-        messages=[ModelMessage.simple("user", "summarise")],
+        task_type=TaskType.CHAT,
+        messages=[ModelMessage.simple("user", "hi")],
+    )
+
+    first = await router.generate(request)
+    assert first.provider == "gemini"
+    assert len(flaky.calls) == 1
+
+    # Cooling down: the healthy provider is used and the flaky one is skipped.
+    second = await router.generate(request)
+    assert second.provider == "gemini"
+    assert len(flaky.calls) == 1
+    assert router.candidates(request) == ["gemini"]
+
+    # ...until the cooldown expires.
+    clock.advance(31.0)
+    assert router.candidates(request) == ["freellmapi", "gemini"]
+
+
+async def test_timeout_cooldown_is_brief_and_last_resort_tries_soonest(tmp_path):
+    clock = Clock()
+    first_down = FakeProvider(
+        "freellmapi",
+        error=ProviderError(
+            ErrorKind.TIMEOUT, "gateway slow", provider="freellmapi", retry_after_s=30.0
+        ),
+    )
+    second_down = FakeProvider(
+        "gemini",
+        error=ProviderError(
+            ErrorKind.TIMEOUT, "gemini slow", provider="gemini", retry_after_s=10.0
+        ),
+    )
+    router = ModelRouter(
+        {"freellmapi": first_down, "gemini": second_down},
+        settings=_settings(tmp_path),
+        clock=clock,
+    )
+    request = ModelRequest(
+        task_type=TaskType.ACTION_SELECTION,
+        messages=[ModelMessage.simple("user", "open chrome")],
     )
 
     with pytest.raises(AllProvidersFailed):
         await router.generate(request)
-    assert len(flaky.calls) == 1
-
-    # Cooling down: no new call is attempted...
-    with pytest.raises(AllProvidersFailed):
-        await router.generate(request)
-    assert len(flaky.calls) == 1
+    assert len(first_down.calls) == 1
+    assert len(second_down.calls) == 1
     assert router.candidates(request) == []
 
-    # ...until the cooldown expires.
-    clock.advance(31.0)
-    assert router.candidates(request) == ["freellmapi"]
+    # Every capable provider is cooling down. Instead of returning an empty
+    # response, retry the one whose cooldown ends soonest (gemini here).
+    clock.advance(1.0)
+    with pytest.raises(AllProvidersFailed):
+        await router.generate(request)
+    assert len(first_down.calls) == 1
+    assert len(second_down.calls) == 2
+
+    # Once the shorter cooldown expires it is a normal candidate again.
+    clock.advance(10.0)
+    assert router.candidates(request) == ["gemini"]
 
 
-async def test_single_timeout_cools_provider_down_for_a_minute(tmp_path):
+async def test_single_timeout_uses_twenty_second_cooldown(tmp_path):
     clock = Clock()
     slow = FakeProvider(
         "freellmapi",
@@ -322,17 +370,23 @@ async def test_single_timeout_cools_provider_down_for_a_minute(tmp_path):
 
     with pytest.raises(AllProvidersFailed):
         await router.generate(request)
-    assert len(slow.calls) == 1
+    assert router.health()["freellmapi"].cooldown_until == clock.now + 20.0
     assert router.candidates(request) == []
 
-    clock.advance(59.0)
-    assert router.candidates(request) == []
-    with pytest.raises(AllProvidersFailed):
-        await router.generate(request)
-    assert len(slow.calls) == 1
-
-    clock.advance(2.0)
+    # Even with the sole provider cooling, a retry is attempted rather than
+    # ending the turn with an empty response.
+    clock.advance(21.0)
     assert router.candidates(request) == ["freellmapi"]
+
+
+async def test_stream_with_no_capable_provider_raises_instead_of_empty(tmp_path):
+    first = FakeProvider("freellmapi")
+    second = FakeProvider("gemini")
+    router = ModelRouter({"freellmapi": first, "gemini": second}, settings=_settings(tmp_path))
+
+    with pytest.raises(AllProvidersFailed):
+        async for _ in router.stream(vision_request()):
+            pass
 
 
 async def test_capability_rejection_does_not_cool_down(tmp_path):
