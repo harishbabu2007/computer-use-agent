@@ -25,6 +25,7 @@ from cli.render import Renderer
 from cli.runtime import build_runtime
 from config.settings import Settings
 from memory.message_store import MessageStore
+from memory.models import Session
 from memory.session_manager import SessionManager
 from models.schemas import ToolCall
 from tests.conftest import make_settings
@@ -257,6 +258,74 @@ def test_switch_by_prefix_and_index(shell_parts):
     commands.dispatch("/switch 1")
     assert sessions.get_active().session_id in {first.session_id, second.session_id}
     assert "Switched to" in buffer.getvalue()
+
+
+class _FixedSessionList:
+    """Minimal SessionManager stand-in with a deterministic order."""
+
+    def __init__(self, sessions: list[Session]) -> None:
+        self._sessions = sessions
+
+    def list(self, *args: object, **kwargs: object) -> list[Session]:
+        return list(self._sessions)
+
+
+def _fake_session(session_id: str, title: str) -> Session:
+    return Session(
+        session_id=session_id,
+        title=title,
+        status="active",
+        summary=None,
+        summary_updated_at=None,
+        token_estimate=0,
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+
+
+def _resolve_against(references: list[Session], reference: str):
+    renderer, buffer = _renderer()
+    commands = SlashCommands(
+        _FixedSessionList(references),  # type: ignore[arg-type]
+        messages=None,  # type: ignore[arg-type]
+        renderer=renderer,
+        confirm=lambda _: True,
+    )
+    return commands._resolve(reference), buffer.getvalue()
+
+
+def test_digit_only_id_prefix_is_preferred_over_a_list_index():
+    sessions = [_fake_session("94463512", "numeric id"), _fake_session("ab12cd34", "other")]
+
+    resolved, output = _resolve_against(sessions, "944635")
+
+    assert resolved is not None and resolved.session_id == "94463512"
+    assert output == ""
+
+
+def test_short_numbers_still_mean_list_positions():
+    sessions = [_fake_session("21234567", "starts with two"), _fake_session("ab12cd34", "second")]
+
+    resolved, _ = _resolve_against(sessions, "2")
+
+    assert resolved is not None and resolved.session_id == "ab12cd34"
+
+
+def test_numeric_reference_falls_back_to_an_id_when_no_index_matches():
+    sessions = [_fake_session("1234abcd", "short prefix")]
+
+    resolved, _ = _resolve_against(sessions, "123")
+
+    assert resolved is not None and resolved.session_id == "1234abcd"
+
+
+def test_unknown_numeric_reference_reports_a_list_number_error():
+    sessions = [_fake_session("94463512", "numeric id")]
+
+    resolved, output = _resolve_against(sessions, "777777")
+
+    assert resolved is None
+    assert "No session #777777" in output
 
 
 def test_switch_reports_ambiguous_or_missing_references(shell_parts):

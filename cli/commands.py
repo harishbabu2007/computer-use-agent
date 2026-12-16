@@ -29,6 +29,10 @@ HELP_ROWS: tuple[tuple[str, str], ...] = (
 
 MAX_HISTORY = 200
 
+# All-digit session ids are common (ids are random hex). Only a token of at
+# least this length is assumed to be an id prefix rather than a list number.
+ID_PREFIX_MIN_CHARS = 4
+
 
 class SlashCommands:
     def __init__(
@@ -165,12 +169,30 @@ class SlashCommands:
             self.renderer.error("There are no conversations to select.")
             return None
         token = reference.strip()
+        if not token:
+            self.renderer.error("Give a session id, id prefix or list number.")
+            return None
+
+        id_matches = [session for session in sessions if session.session_id.startswith(token)]
+        # Session ids are random hex, so an all-digit token can be a real id
+        # prefix (e.g. "944635"). A long digit-only token is far more likely to
+        # be an id than a list index, so it wins when it is unambiguous.
+        if token.isdigit() and len(token) >= ID_PREFIX_MIN_CHARS and len(id_matches) == 1:
+            return id_matches[0]
         if token.isdigit():
             index = int(token) - 1
             if 0 <= index < len(sessions):
                 return sessions[index]
+            if len(id_matches) == 1:
+                return id_matches[0]
+            if len(id_matches) > 1:
+                self.renderer.error(
+                    f"'{reference}' matches {len(id_matches)} sessions; use a longer id prefix."
+                )
+                return None
             self.renderer.error(f"No session #{token}; run /sessions for the list.")
             return None
+
         matches: Sequence[Session] = [
             session
             for session in sessions
