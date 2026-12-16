@@ -82,37 +82,65 @@ def _window_process(hwnd: int) -> str | None:
         return None
 
 
-def bring_windows_to_current_desktop(*, processes: tuple[str, ...] = ("chrome.exe",)) -> int:
-    """Move windows owned by ``processes`` onto the active virtual desktop.
+def chrome_window_handles() -> list[int]:
+    """Handles of all Chrome windows across every virtual desktop, front first.
 
-    Returns how many windows were moved. Used after connecting to Chrome so the
-    browser the agent drives is on the desktop the user is actually looking at.
+    Uses the virtual-desktop view collection rather than ``EnumWindows`` so a
+    window created on another desktop is still discoverable. Never moves or
+    otherwise touches existing windows.
     """
-    from pyvda import VirtualDesktop, get_apps_by_z_order
+    from pyvda import get_apps_by_z_order
 
     try:
-        current = VirtualDesktop.current()
+        views = get_apps_by_z_order(switcher_windows=True, current_desktop=False)
     except Exception as exc:
         raise BackendError(
             BackendErrorKind.UNAVAILABLE, f"virtual desktop API unavailable: {exc}"
         ) from exc
 
-    wanted = {name.casefold() for name in processes}
-    moved = 0
-    for view in get_apps_by_z_order(switcher_windows=True, current_desktop=False):
+    handles: list[int] = []
+    seen: set[int] = set()
+    for view in views:
         try:
-            if view.is_on_current_desktop():
-                continue
-            name = _window_process(view.hwnd)
-            if name is None or name.casefold() not in wanted:
-                continue
-            view.move(current)
-            moved += 1
+            hwnd = int(view.hwnd)
         except Exception:
-            log.debug("could not move a window to the current desktop", exc_info=True)
-    if moved:
-        log.info("moved %d window(s) to the current virtual desktop", moved)
-    return moved
+            continue
+        if hwnd in seen:
+            continue
+        name = _window_process(hwnd)
+        if name is None or name.casefold() != "chrome.exe":
+            continue
+        seen.add(hwnd)
+        handles.append(hwnd)
+    return handles
 
 
-__all__ = ["bring_windows_to_current_desktop", "list_desktops", "switch"]
+def move_window_to_current_desktop(hwnd: int) -> bool:
+    """Move exactly one window to the active virtual desktop.
+
+    Returns ``True`` when the window was moved and ``False`` when it was
+    already on the current desktop. Only the supplied handle is ever touched.
+    """
+    from pyvda import AppView, VirtualDesktop
+
+    try:
+        current = VirtualDesktop.current()
+        view = AppView(hwnd=hwnd)
+        if view.is_on_current_desktop():
+            return False
+        view.move(current)
+    except Exception as exc:
+        raise BackendError(
+            BackendErrorKind.FAILED,
+            f"could not move window {hwnd} to the current virtual desktop: {exc}",
+        ) from exc
+    log.info("moved window %s to the current virtual desktop", hwnd)
+    return True
+
+
+__all__ = [
+    "chrome_window_handles",
+    "list_desktops",
+    "move_window_to_current_desktop",
+    "switch",
+]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import json
 import logging
 import time
 import uuid
@@ -60,39 +61,72 @@ class GeminiProvider(BaseModelProvider):
 
     # --- mapping ----------------------------------------------------------
     def _to_contents(self, messages: list[ModelMessage]) -> list[types.Content]:
+        """Map provider-neutral history onto Gemini contents.
+
+        Gemini 3 rejects any function-call part that lacks the thought signature
+        it issued. Tool calls made by another provider (for example FreeLLMAPI)
+        have no such signature, so their calls *and* results are replayed as
+        plain text instead of native functionCall/functionResponse parts.
+        """
         contents: list[types.Content] = []
+        signed_call_ids: set[str] = set()
+        unsigned_call_ids: set[str] = set()
         for message in messages:
             if message.role == "system":
                 continue  # system_instruction is set on the config
             if message.role == "tool" and message.tool_result is not None:
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_function_response(
-                                name=message.tool_result.name,
-                                response={"result": message.tool_result.content},
-                            )
-                        ],
+                result = message.tool_result
+                if result.tool_call_id in signed_call_ids:
+                    contents.append(
+                        types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_function_response(
+                                    name=result.name,
+                                    response={"result": result.content},
+                                )
+                            ],
+                        )
                     )
-                )
+                else:
+                    label = (
+                        "earlier tool call"
+                        if result.tool_call_id in unsigned_call_ids
+                        else "tool call from earlier context"
+                    )
+                    contents.append(
+                        types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_text(
+                                    text=f"Result of {label} '{result.name}': {result.content}"
+                                )
+                            ],
+                        )
+                    )
                 continue
             parts: list[types.Part] = []
-            for part in message.parts:
-                if isinstance(part, types.Part):  # pragma: no cover - defensive
-                    parts.append(part)
             for block in message.parts:
                 if getattr(block, "type", None) == "text" and block.text:
                     parts.append(types.Part.from_text(text=block.text))
                 elif getattr(block, "type", None) == "image":
                     parts.append(types.Part.from_bytes(data=block.data, mime_type=block.mime_type))
+            unsigned_notes: list[str] = []
             for call in message.tool_calls:
+                if call.signature is None:
+                    unsigned_call_ids.add(call.id)
+                    arguments = json.dumps(call.arguments, ensure_ascii=False, sort_keys=True)
+                    unsigned_notes.append(f"Called tool '{call.name}' with arguments {arguments}.")
+                    continue
+                signed_call_ids.add(call.id)
                 parts.append(
                     types.Part(
                         function_call=types.FunctionCall(name=call.name, args=call.arguments),
                         thought_signature=_decode_signature(call.signature),
                     )
                 )
+            if unsigned_notes:
+                parts.append(types.Part.from_text(text="\n".join(unsigned_notes)))
             if not parts:
                 continue
             contents.append(
@@ -228,6 +262,7 @@ class GeminiProvider(BaseModelProvider):
             async for chunk in with_idle_timeout(
                 stream,
                 idle_timeout_s=self._stream_idle_timeout,
+                first_event_timeout_s=max(5.0, request.timeout_s),
                 provider=self.name,
             ):
                 candidates = chunk.candidates or []
@@ -292,7 +327,8 @@ class GeminiProvider(BaseModelProvider):
         if isinstance(exc, ProviderError):
             return exc
         if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-            return ProviderError(ErrorKind.TIMEOUT, "Gemini request timed out", provider=self.name)
+            detail = str(exc).strip() or "Gemini request timed out"
+            return ProviderError(ErrorKind.TIMEOUT, detail[:300], provider=self.name)
         code = _status_code(exc)
         message = str(exc).replace("\n", " ")[:300]
         if code == 429 or "RESOURCE_EXHAUSTED" in message:

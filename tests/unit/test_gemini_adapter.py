@@ -12,7 +12,7 @@ import base64
 from google.genai import types
 
 from models.gemini import GeminiProvider, _decode_signature, _encode_signature
-from models.schemas import ModelMessage, ToolCall
+from models.schemas import ModelMessage, ToolCall, ToolResultMessage
 from tests.conftest import make_settings
 
 
@@ -65,6 +65,81 @@ def test_assistant_tool_call_is_resent_with_its_signature(tmp_path):
     part = contents[0].parts[0]
     assert part.function_call is not None and part.function_call.name == "desktop_click"
     assert part.thought_signature == b"sig-bytes"
+
+
+def test_unsigned_foreign_tool_call_is_replayed_as_text(tmp_path):
+    provider = _provider(tmp_path)
+    call = ToolCall(
+        id="freellmapi-call-1",
+        name="browser_connect_profile",
+        arguments={"profile": "Profile 3"},
+    )
+    messages = [
+        ModelMessage.simple("user", "open college"),
+        ModelMessage(role="assistant", tool_calls=[call]),
+        ModelMessage(
+            role="tool",
+            tool_result=ToolResultMessage(
+                tool_call_id="freellmapi-call-1",
+                name="browser_connect_profile",
+                content="OK switched",
+            ),
+        ),
+    ]
+
+    contents = provider._to_contents(messages)
+
+    assert len(contents) == 3
+    assistant = contents[1]
+    assert assistant.role == "model"
+    assert all(part.function_call is None for part in assistant.parts)
+    assert "browser_connect_profile" in "".join(part.text or "" for part in assistant.parts)
+    result = contents[2]
+    assert result.role == "user"
+    assert all(part.function_response is None for part in result.parts)
+    assert "OK switched" in "".join(part.text or "" for part in result.parts)
+
+
+def test_signed_gemini_tool_call_keeps_native_function_parts(tmp_path):
+    provider = _provider(tmp_path)
+    call = ToolCall(
+        id="gemini-1",
+        name="desktop_click",
+        arguments={"element_id": "e1"},
+        signature=base64.b64encode(b"sig").decode(),
+    )
+    messages = [
+        ModelMessage(role="assistant", tool_calls=[call]),
+        ModelMessage(
+            role="tool",
+            tool_result=ToolResultMessage(
+                tool_call_id="gemini-1", name="desktop_click", content="clicked"
+            ),
+        ),
+    ]
+
+    contents = provider._to_contents(messages)
+
+    assert contents[0].parts[0].function_call.name == "desktop_click"
+    assert contents[1].parts[0].function_response is not None
+    assert contents[1].parts[0].function_response.name == "desktop_click"
+
+
+def test_orphan_tool_result_without_signed_call_is_replayed_as_text(tmp_path):
+    provider = _provider(tmp_path)
+    messages = [
+        ModelMessage(
+            role="tool",
+            tool_result=ToolResultMessage(
+                tool_call_id="missing", name="desktop_click", content="clicked"
+            ),
+        )
+    ]
+
+    contents = provider._to_contents(messages)
+
+    assert contents[0].parts[0].function_response is None
+    assert "clicked" in (contents[0].parts[0].text or "")
 
 
 def test_signature_helpers_round_trip_and_tolerate_plain_text():

@@ -16,6 +16,8 @@ def make_settings(tmp_path: Path, **overrides: object) -> Settings:
         "db_path": tmp_path / "agent.db",
         "log_dir": tmp_path / "logs",
         "screenshot_retention_hours": 0,
+        "freellmapi_first_event_timeout_s": 0.5,
+        "chrome_window_timeout_s": 0.5,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]

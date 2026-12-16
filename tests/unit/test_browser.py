@@ -810,7 +810,7 @@ async def test_configured_profile_accepts_chromes_display_name(tmp_path):
     assert "Profile%203" in chromium.connect_calls[0]["endpoint"]
 
 
-async def test_use_profile_is_a_no_op_for_the_active_profile(tmp_path):
+async def test_use_profile_reopens_a_fresh_window_for_the_active_profile(tmp_path):
     context, _, _ = page_with_extension_tab()
     chromium = FakeChromium(browser=FakeBrowser([context]))
     controller, playwright = build(tmp_path, chromium, info=profile_info(tmp_path))
@@ -818,8 +818,11 @@ async def test_use_profile_is_a_no_op_for_the_active_profile(tmp_path):
     await controller.start()
     assert await controller.use_profile("Default") == "Default"
 
-    assert len(chromium.connect_calls) == 1
-    assert playwright.stopped is False
+    assert len(chromium.connect_calls) == 2
+    assert playwright.stopped is True
+    assert controller.ready is True
+
+    await controller.aclose()
 
 
 async def test_use_profile_unknown_name_lists_available_profiles(tmp_path):
@@ -863,46 +866,6 @@ async def test_snapshot_reports_the_connected_profile(tmp_path):
 
     assert page.profile == "Default"
     assert page.profile_name == "Person 1"
-
-
-def build_with_hook(tmp_path: Path, chromium: FakeChromium, hook):
-    settings = make_settings(tmp_path)
-    playwright = FakePlaywright(chromium)
-    controller = BrowserController(
-        settings,
-        playwright_factory=factory_for(playwright),
-        chrome_probe=lambda **_: chrome_info(),
-        on_connected=hook,
-    )
-    return controller
-
-
-async def test_connected_hook_runs_after_connecting(tmp_path):
-    context, _, _ = page_with_extension_tab()
-    chromium = FakeChromium(browser=FakeBrowser([context]))
-    seen: list[ChromeMode] = []
-
-    async def hook(mode: ChromeMode) -> None:
-        seen.append(mode)
-
-    controller = build_with_hook(tmp_path, chromium, hook)
-    await controller.start()
-
-    assert seen == [ChromeMode.EXTENSION]
-
-
-async def test_connected_hook_failure_does_not_break_the_connection(tmp_path):
-    context, _, _ = page_with_extension_tab()
-    chromium = FakeChromium(browser=FakeBrowser([context]))
-
-    async def hook(mode: ChromeMode) -> None:
-        raise RuntimeError("virtual desktop API exploded")
-
-    controller = build_with_hook(tmp_path, chromium, hook)
-    await controller.start()
-
-    assert controller.ready is True
-    assert controller.mode is ChromeMode.EXTENSION
 
 
 def test_tab_model_defaults():

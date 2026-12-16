@@ -189,7 +189,9 @@ class Observer:
         lines.append(
             "If the task names a profile (for example 'college', 'work' or a person), "
             "pass it to browser_connect_profile(profile='<directory>'): the agent opens "
-            "that profile's window through Windows first and then attaches Playwright. "
+            "a fresh window for that profile through Windows on the current virtual "
+            "desktop (existing Chrome windows are never moved) and then attaches "
+            "Playwright. "
             "Use desktop_open_application(app='chrome', profile=...) when the user asks to "
             "open Chrome or a URL on the desktop. If the task names no profile, connect "
             "the configured one. After connecting, continue with browser_snapshot or "

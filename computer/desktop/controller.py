@@ -117,13 +117,6 @@ class DesktopController(DesktopBackend):
     ) -> VirtualDesktopInfo:
         return await self._worker.run(virtual_desktop.switch, index, direction)
 
-    async def bring_windows_to_current_desktop(
-        self, *, processes: tuple[str, ...] = ("chrome.exe",)
-    ) -> int:
-        return await self._worker.run(
-            virtual_desktop.bring_windows_to_current_desktop, processes=processes
-        )
-
     async def open_application(
         self,
         *,
@@ -140,8 +133,21 @@ class DesktopController(DesktopBackend):
     def _open_application(
         self, app: str, profile: str | None, url: str | None
     ) -> LaunchedApplication:
+        is_chrome = (app or "").strip().lower() == "chrome"
+        before: set[int] | None = None
+        if is_chrome:
+            try:
+                before = set(virtual_desktop.chrome_window_handles())
+            except BackendError:
+                # Without a reliable "before" snapshot we cannot tell which
+                # window is new. Never guess: moving an existing window is worse
+                # than leaving placement to Chrome.
+                log.warning(
+                    "could not enumerate existing Chrome windows; skipping window placement",
+                    exc_info=True,
+                )
         try:
-            return apps.launch(
+            launched = apps.launch(
                 app,
                 profile=profile,
                 url=url,
@@ -153,6 +159,53 @@ class DesktopController(DesktopBackend):
             raise BackendError(BackendErrorKind.INVALID_STATE, str(exc)) from exc
         except OSError as exc:
             raise BackendError(BackendErrorKind.FAILED, str(exc)) from exc
+
+        if not is_chrome or before is None:
+            return launched
+        return self._place_new_chrome_window(launched, before)
+
+    def _wait_for_new_chrome_window(self, before: set[int]) -> int | None:
+        deadline = time.monotonic() + self.settings.chrome_window_timeout_s
+        while True:
+            try:
+                current = virtual_desktop.chrome_window_handles()
+            except BackendError:
+                log.debug("could not list Chrome windows while waiting", exc_info=True)
+                current = []
+            for hwnd in current:
+                if hwnd not in before:
+                    return hwnd
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.1)
+
+    def _place_new_chrome_window(
+        self, launched: LaunchedApplication, before: set[int]
+    ) -> LaunchedApplication:
+        hwnd = self._wait_for_new_chrome_window(before)
+        if hwnd is None:
+            log.warning("Chrome started but no new top-level window appeared in time")
+            return launched
+        on_current = False
+        try:
+            moved = virtual_desktop.move_window_to_current_desktop(hwnd)
+            on_current = True
+            if moved:
+                log.info("moved new Chrome window %s to the active virtual desktop", hwnd)
+        except BackendError:
+            log.warning(
+                "could not move new Chrome window %s to the active virtual desktop",
+                hwnd,
+                exc_info=True,
+            )
+        try:
+            windows.focus_window(hwnd)
+        except BackendError:
+            log.warning("could not focus new Chrome window %s", hwnd, exc_info=True)
+        detail = launched.detail + (f"; new window {hwnd}")
+        if on_current:
+            detail += " on the current virtual desktop"
+        return launched.model_copy(update={"window_handle": hwnd, "detail": detail})
 
     # --- worker-thread implementations -----------------------------------
     def _capture(self, region: Rect | None) -> ScreenCapture:

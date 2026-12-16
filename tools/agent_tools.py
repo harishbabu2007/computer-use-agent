@@ -742,8 +742,9 @@ def desktop_tools() -> list[Tool]:
             description=(
                 "Start an allowlisted Windows application: chrome, notepad, explorer, "
                 "calculator or paint. For Chrome, pass the profile directory to open that "
-                "profile (for example 'Profile 3'). Prefer browser_connect_profile when the "
-                "task is about web pages: it opens Chrome through Windows first, then attaches "
+                "profile (for example 'Profile 3'); Chrome always opens a fresh window on the "
+                "current virtual desktop. Prefer browser_connect_profile when the task is about "
+                "web pages: it opens a fresh Chrome window through Windows first, then attaches "
                 "Playwright to the same profile."
             ),
             args_model=OpenApplicationArgs,
@@ -772,13 +773,15 @@ def browser_tools(*, allow_js: bool = False) -> list[Tool]:
         Tool(
             name="browser_connect_profile",
             description=(
-                "Reconnect Chrome using another profile, by directory ('Profile 3') or "
-                "display name ('iitj.ac.in'). The user's real tabs and logins in that "
-                "profile become available. Call browser_list_profiles first if unsure."
+                "Open a fresh Chrome window for a profile (directory 'Profile 3' or "
+                "display name 'iitj.ac.in') on the user's current virtual desktop and "
+                "attach Playwright to it. Existing Chrome windows are left untouched. "
+                "The user's real tabs and logins in that profile become available. "
+                "Call browser_list_profiles first if unsure."
             ),
             args_model=BrowserConnectProfileArgs,
             handler=_browser_connect_profile,
-            risk=RiskLevel.CAUTION,
+            risk=RiskLevel.SAFE,
             requires="browser",
         ),
         Tool(

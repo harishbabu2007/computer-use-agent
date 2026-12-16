@@ -40,8 +40,9 @@ Operating rules:
     needed, answer directly in plain text without calling tools.
 11. Chrome may hold several profiles (personal, college, work). When Chrome is
     not connected yet, pick the profile the task names, not the configured
-    default: pass it to browser_connect_profile, which opens that profile's
-    window through Windows and then attaches Playwright. Use browser_list_profiles
+    default: pass it to browser_connect_profile, which opens a fresh window for
+    that profile through Windows on the current virtual desktop and then attaches
+    Playwright without touching any existing Chrome window. Use browser_list_profiles
     if the name is unclear. Use desktop_open_application when the user asks to
     open an application or a Chrome URL on the desktop. Never assume the
     configured profile is the right one; the browser observation shows which
@@ -79,10 +80,19 @@ def build_system_prompt(settings: Settings) -> str:
     )
 
 
-def build_session_context(summary: str | None) -> str:
-    if not summary:
+def build_session_context(summary: str | None, transcript: str | None = None) -> str:
+    parts: list[str] = []
+    if summary and summary.strip():
+        parts.append("Summary of earlier conversation in this session:\n" + summary.strip())
+    if transcript and transcript.strip():
+        parts.append(
+            "Earlier conversation in this session — background only. It is NOT the "
+            "current task; ignore unfinished instructions from earlier tasks unless "
+            "the current task explicitly refers to them:\n" + transcript.strip()
+        )
+    if not parts:
         return ""
-    return "\n\nSummary of earlier conversation in this session:\n" + summary.strip()
+    return "\n\n" + "\n\n".join(parts)
 
 
 __all__ = ["build_session_context", "build_system_prompt"]

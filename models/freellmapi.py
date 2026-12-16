@@ -64,6 +64,7 @@ class FreeLLMAPIProvider(BaseModelProvider):
         self._base_url = settings.freellmapi_base_url
         self._default_model = settings.freellmapi_model
         self._timeout = settings.freellmapi_timeout_s
+        self._first_event_timeout = settings.freellmapi_first_event_timeout_s
         self._stream_idle_timeout = settings.model_stream_idle_timeout_s
         self._client = AsyncOpenAI(
             api_key=settings.freellmapi_api_key.get_secret_value(),
@@ -150,9 +151,9 @@ class FreeLLMAPIProvider(BaseModelProvider):
             completion = raw.parse()
             headers = {k.lower(): v for k, v in dict(raw.headers).items()}
         except (APITimeoutError, TimeoutError) as exc:
-            raise ProviderError(
-                ErrorKind.TIMEOUT, f"request timed out: {exc}", provider=self.name
-            ) from exc
+            detail = _short(exc)
+            message = f"request timed out: {detail}" if detail else "request timed out"
+            raise ProviderError(ErrorKind.TIMEOUT, message, provider=self.name) from exc
         except APIConnectionError as exc:
             raise ProviderError(
                 ErrorKind.PROVIDER_DOWN,
@@ -255,12 +256,14 @@ class FreeLLMAPIProvider(BaseModelProvider):
         payload["stream"] = True
         buffer: dict[int, dict[str, Any]] = {}
         finish: str | None = None
+        first_event_timeout = max(1.0, min(self._first_event_timeout, request.timeout_s))
         try:
-            async with asyncio.timeout(max(5.0, request.timeout_s)):
+            async with asyncio.timeout(first_event_timeout):
                 stream = await self._client.chat.completions.create(**payload)
             async for chunk in with_idle_timeout(
                 stream,
                 idle_timeout_s=self._stream_idle_timeout,
+                first_event_timeout_s=first_event_timeout,
                 provider=self.name,
             ):
                 if not chunk.choices:
@@ -406,7 +409,9 @@ def _classify_exception(exc: Exception, provider: str) -> ProviderError:
     if isinstance(exc, ProviderError):
         return exc
     if isinstance(exc, (APITimeoutError, TimeoutError)):
-        return ProviderError(ErrorKind.TIMEOUT, _short(exc), provider=provider)
+        detail = _short(exc)
+        message = detail if detail else "request timed out (gateway did not respond in time)"
+        return ProviderError(ErrorKind.TIMEOUT, message, provider=provider)
     if isinstance(exc, APIConnectionError):
         return ProviderError(ErrorKind.PROVIDER_DOWN, _short(exc), provider=provider)
     if isinstance(exc, APIStatusError):

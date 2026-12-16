@@ -55,7 +55,6 @@ log = logging.getLogger("agent.browser.controller")
 
 PlaywrightFactory = Callable[[], Awaitable[Any]]
 ChromeProbe = Callable[..., ChromeInfo]
-ConnectedHook = Callable[[ChromeMode], Awaitable[None]]
 ProfileLauncher = Callable[[str], Awaitable[str | None]]
 
 _CLIENT_NAME = "personal-agent"
@@ -132,7 +131,6 @@ class BrowserController(BrowserBackend):
         *,
         playwright_factory: PlaywrightFactory | None = None,
         chrome_probe: ChromeProbe | None = None,
-        on_connected: ConnectedHook | None = None,
         profile_launcher: ProfileLauncher | None = None,
     ) -> None:
         self.settings = settings
@@ -141,7 +139,6 @@ class BrowserController(BrowserBackend):
         self.connection_detail = "not connected"
         self._factory = playwright_factory or _default_playwright_factory
         self._chrome_probe = chrome_probe or detect_chrome
-        self._on_connected = on_connected
         self._profile_launcher = profile_launcher
         self._playwright: Any = None
         self._browser: Any = None
@@ -190,7 +187,6 @@ class BrowserController(BrowserBackend):
                 else:
                     self.connection_detail = mode.value
                 log.info("connected to Chrome via %s", self.connection_detail)
-                await self._after_connect(mode)
                 return
 
             await self._stop_playwright()
@@ -261,8 +257,10 @@ class BrowserController(BrowserBackend):
             directory = resolve_profile(info, profile)
         except LookupError as exc:
             raise _to_backend(BackendErrorKind.NOT_FOUND, str(exc)) from exc
-        if self.ready and directory == self.active_profile:
-            return directory
+        # Always reconnect: the profile launcher opens a fresh Chrome window on
+        # the user's current virtual desktop before Playwright attaches. That
+        # keeps an already-connected profile from acting in an old window on
+        # another desktop.
         names = {entry.directory: entry.name for entry in list_profiles(info)}
         await self._reset_connection()
         self._profile_override = directory
@@ -775,22 +773,14 @@ class BrowserController(BrowserBackend):
         if BROWSER_SETTLE_MS > 0:
             await asyncio.sleep(BROWSER_SETTLE_MS / 1000)
 
-    async def _after_connect(self, mode: ChromeMode) -> None:
-        """Optional housekeeping after a successful connection (e.g. window placement)."""
-        if self._on_connected is None:
-            return
-        try:
-            await self._on_connected(mode)
-        except Exception:
-            log.warning("post-connect window placement failed", exc_info=True)
-
     async def _prepare_profile(self, profile: str) -> None:
-        """Open a Chrome window for this profile through Windows before Playwright.
+        """Open a fresh Chrome window for this profile through Windows first.
 
         The launcher is supplied by the runtime and starts the real chrome.exe
-        with ``--profile-directory`` (and brings the window to the active
-        virtual desktop). It is best-effort: if it fails, Playwright may still
-        be able to reach the profile, so the connection attempt continues.
+        with ``--profile-directory`` and ``--new-window``, moving and focusing
+        only that new window on the current virtual desktop. It is best-effort:
+        if it fails, Playwright may still be able to reach the profile, so the
+        connection attempt continues.
         """
         if self._profile_launcher is None:
             return

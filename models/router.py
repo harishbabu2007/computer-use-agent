@@ -390,7 +390,13 @@ class ModelRouter:
             log.debug("provider %s rejected request: %s", name, error)
             return
         tracker = self._health[name]
-        tracker.record_failure(error.kind.value, error.message, self._clock(), error.retry_after_s)
+        retry_after = error.retry_after_s
+        if error.kind is ErrorKind.TIMEOUT and retry_after is None:
+            # A request that never answered is the worst kind of stall: skip
+            # this provider for a while instead of paying the timeout again on
+            # the next turn.
+            retry_after = 60.0
+        tracker.record_failure(error.kind.value, error.message, self._clock(), retry_after)
         if (
             error.kind is ErrorKind.QUOTA_EXHAUSTED
             and tracker.consecutive_failures >= 2

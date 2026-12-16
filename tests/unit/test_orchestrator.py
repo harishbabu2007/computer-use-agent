@@ -723,6 +723,22 @@ async def test_session_summary_is_injected_into_the_system_prompt(env):
     assert "Earlier: the user prefers Chrome." in e.router.requests[0].system
 
 
+async def test_new_task_is_not_contaminated_by_the_previous_task(env):
+    e = env(turns=[text_turn("first answer"), text_turn("second answer")])
+
+    await e.orchestrator.run(e.session.session_id, "open google classroom and read announcements")
+    await e.orchestrator.run(e.session.session_id, "open google.com and youtube.com")
+
+    second = e.router.requests[1]
+    assert [message.role for message in second.messages] == ["user"]
+    assert second.messages[0].text == "open google.com and youtube.com"
+    assert "background only" in second.system
+    assert "open google classroom" in second.system
+    assert "first answer" in second.system
+    # The live current task must not be duplicated into the background prompt.
+    assert second.system.count("open google.com and youtube.com") == 0
+
+
 async def test_summarizer_runs_when_the_context_requires_it(env):
     class SpySummarizer:
         def __init__(self) -> None:

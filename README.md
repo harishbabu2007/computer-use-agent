@@ -182,12 +182,17 @@ extension mode is the default and the only one that sees your normal sessions.
    shows the profiles and `browser_connect_profile` reconnects to the one the
    user named (for example "college" or "iitj.ac.in"). Profile switching is
    extension-only, and it never falls back to CDP or an isolated launch.
-4. You do not have to start Chrome first. When the agent needs a profile that
-   is not running, it opens the real `chrome.exe --profile-directory=<dir>`
-   **through Windows**, brings that window to your current virtual desktop, and
-   only then attaches Playwright. `desktop_open_application` exposes the same
+4. You do not have to start Chrome first. To attach to a profile the agent
+   always opens a **fresh** Chrome window through Windows:
+   `chrome.exe --profile-directory=<dir> --new-window about:blank`. It detects
+   the newly created window handle, moves **only that new window** to your
+   current virtual desktop (pyvda/Win32) and focuses it before Playwright
+   attaches. Existing Chrome windows on other desktops are never
+   moved, reused or closed. `desktop_open_application` exposes the same
    launcher for Chrome, Notepad, Explorer, Calculator and Paint; there is no
-   shell and no free-form command line.
+   shell and no free-form command line. Windows APIs own app/window lifecycle;
+   Playwright is still required for the page DOM because Chrome does not expose
+   web-page content through Windows UI Automation.
 5. The connection opens a Playwright "connect" tab in that profile. Select the
    tabs to share and approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S`
    (default 120 s).
@@ -196,10 +201,11 @@ extension mode is the default and the only one that sees your normal sessions.
    longer require the approval page. Treat it as a secret.
 
 Disconnecting only stops Playwright. The agent never closes your browser, and
-shared tabs stay open (`close-tabs-on-disconnect=false`). After connecting, it
-moves the Chrome window onto the virtual desktop you are currently using, so a
-Chrome that was open on another desktop comes to you instead of acting off
-screen.
+shared tabs stay open (`close-tabs-on-disconnect=false`). Choosing or switching
+a profile does not require confirmation; only the new window created for that
+task is touched. If you switch virtual desktops while a task is still running,
+the agent keeps working in its own Chrome window on the desktop where that
+window was opened and does not drag your other Chrome windows after you.
 
 ### 2. CDP mode
 
@@ -333,7 +339,9 @@ providers that advertise vision support.
   turn cannot repeat an action that already ran.
 - Only user messages and the final assistant message are persisted as
   conversation history. Intermediate tool chatter stays in the task's working
-  context, keeping future tasks clean.
+  context, keeping future tasks clean. Earlier turns are passed as clearly
+  labelled background context, never as live instructions that could override
+  the current task.
 - When the context grows, older messages are summarised (provider-neutral,
   reliable task class) and injected into the system prompt. If summarisation
   fails, the agent falls back to deterministic truncation rather than failing
@@ -353,9 +361,9 @@ Key groups:
 
 | Group | Variables |
 | --- | --- |
-| FreeLLMAPI | `FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `FREELLMAPI_MODEL`, `FREELLMAPI_TIMEOUT_S` |
+| FreeLLMAPI | `FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `FREELLMAPI_MODEL`, `FREELLMAPI_TIMEOUT_S`, `FREELLMAPI_FIRST_EVENT_TIMEOUT_S` |
 | Gemini | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` |
-| Chrome | `CHROME_CONNECTION_MODE`, `CHROME_PROFILE_DIR`, `CHROME_EXECUTABLE_PATH`, `CHROME_USER_DATA_DIR`, `CHROME_CDP_URL`, `CHROME_AUTOMATION_PROFILE_DIR`, `PLAYWRIGHT_EXTENSION_TOKEN`, `CHROME_CONNECT_TIMEOUT_S` |
+| Chrome | `CHROME_CONNECTION_MODE`, `CHROME_PROFILE_DIR`, `CHROME_EXECUTABLE_PATH`, `CHROME_USER_DATA_DIR`, `CHROME_CDP_URL`, `CHROME_AUTOMATION_PROFILE_DIR`, `PLAYWRIGHT_EXTENSION_TOKEN`, `CHROME_CONNECT_TIMEOUT_S`, `CHROME_WINDOW_TIMEOUT_S` |
 | Budgets | `AGENT_MAX_ITERATIONS`, `AGENT_MAX_ACTIONS`, `AGENT_MAX_BATCH_ACTIONS`, `AGENT_MAX_RECOVERY_ATTEMPTS`, `AGENT_MAX_TASK_SECONDS`, `MODEL_REQUEST_TIMEOUT_S`, `MODEL_STREAM_IDLE_TIMEOUT_S`, `MODEL_TEMPERATURE`, `TOOL_TIMEOUT_S` |
 | Perception | `VISION_MODE`, `SCREENSHOT_MAX_EDGE`, `SCREENSHOT_JPEG_QUALITY`, `UI_TREE_MAX_NODES`, `UI_TREE_MAX_DEPTH`, `UI_NAME_MAX_CHARS`, `OCR_ENABLED`, `BROWSER_ALLOW_JS_EVAL` |
 | Memory | `DB_PATH`, `CONTEXT_BUDGET_TOKENS`, `CONTEXT_KEEP_RECENT_MESSAGES`, `SCREENSHOT_RETENTION_HOURS` |
@@ -462,16 +470,28 @@ before connecting and reports it instead of opening that page.
 within `CHROME_CONNECT_TIMEOUT_S`, or create an extension token and set
 `PLAYWRIGHT_EXTENSION_TOKEN`.
 
-**A task goes silent for a long time** — a provider stream that stops sending is
-now cut off after `MODEL_STREAM_IDLE_TIMEOUT_S` (default 30 s). If no text was
-shown yet, the router falls back to the other provider. Look for
-`stream sent no data` in `logs/agent.jsonl` to confirm which provider stalled.
+**A task goes silent for a long time** — FreeLLMAPI must produce its first
+stream event within `FREELLMAPI_FIRST_EVENT_TIMEOUT_S` (default 12 s); if it
+does not, the router falls back to Gemini immediately and cools FreeLLMAPI down
+for a minute so later turns do not stall again. For streams that have started,
+gaps between chunks are cut off after `MODEL_STREAM_IDLE_TIMEOUT_S` (default
+30 s); the first Gemini chunk is allowed up to `MODEL_REQUEST_TIMEOUT_S` because
+large tool prompts can take time to think. Look for `timed out` or
+`stream sent no data` in `logs/agent.jsonl`.
 
 **Chrome uses the wrong profile or opens on another desktop** — when the task
-names a profile, the agent passes it to `browser_connect_profile`, which opens
-`chrome.exe --profile-directory=<dir>` through Windows and moves that window to
-the virtual desktop you are using before Playwright attaches. Name the profile
-explicitly (for example "use iitj.ac.in") if the task is ambiguous.
+names a profile, the agent passes it to `browser_connect_profile`, which always
+opens a fresh `chrome.exe --profile-directory=<dir> --new-window about:blank`
+window through Windows, moves/focuses only that newly created window on your
+current virtual desktop, and only then attaches Playwright. Existing Chrome
+windows are never moved. Name the profile explicitly (for example "use
+iitj.ac.in") if the task is ambiguous.
+
+**A new task seems to continue the previous task** — earlier conversation is
+now sent to the model only as clearly-labelled background context in the system
+prompt; the live message stream starts with the current user task. Unfinished
+instructions from an earlier or cancelled task are not replayed as active
+instructions. Use `/new` for a completely fresh session.
 
 **`No Windows console found`** — run from Windows Terminal, PowerShell or
 `cmd.exe`, not from a redirected/non-interactive process.

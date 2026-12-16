@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
 from contextlib import suppress
@@ -83,51 +82,28 @@ def _build_desktop(settings: Settings) -> Any:
 
 def _build_browser(settings: Settings, desktop: Any) -> Any:
     from computer.browser.controller import BrowserController
-    from computer.chrome_detect import running_profile_directories
-
-    async def place_windows() -> int:
-        """Bring the real Chrome window onto the desktop the user is looking at."""
-        mover = getattr(desktop, "bring_windows_to_current_desktop", None)
-        if mover is None:
-            return 0
-        return int(await mover())
 
     async def prepare_profile(profile: str) -> str:
-        """Open this Chrome profile through Windows before Playwright attaches.
+        """Open a fresh Chrome window for this profile through Windows.
 
-        Chrome forwards a second launch to the already-running browser and opens
-        a window in the requested profile. Doing that here means the connect tab
-        Playwright opens lands on the user's desktop instead of another one.
+        Always creates a new window ("--new-window about:blank") in the target
+        profile. The Windows controller moves and focuses only that newly
+        created window on the user's current virtual desktop; existing Chrome
+        windows are never moved or reused. Playwright attaches afterwards.
         """
-        already_running = profile in running_profile_directories()
-        if not already_running:
-            opener = getattr(desktop, "open_application", None)
-            if opener is not None:
-                await opener(app="chrome", profile=profile)
-                # A forwarded launch is executed by the existing Chrome process,
-                # whose command line does not change. Poll briefly as a fast path
-                # for a cold start, then continue either way.
-                for _ in range(8):
-                    if profile in running_profile_directories():
-                        break
-                    await asyncio.sleep(0.25)
-        moved = await place_windows()
-        if moved:
-            log.info("moved %d Chrome window(s) to the active virtual desktop", moved)
-        if already_running:
-            return f"Chrome profile '{profile}' was already running via Windows"
+        opener = getattr(desktop, "open_application", None)
+        if opener is None:
+            return ""
+        launched = await opener(app="chrome", profile=profile, url="about:blank")
+        handle = getattr(launched, "window_handle", None)
+        if handle is not None:
+            return (
+                f"opened a fresh Chrome window for profile '{profile}' "
+                f"(window {handle}) on the current virtual desktop"
+            )
         return f"opened Chrome profile '{profile}' through Windows"
 
-    async def after_connect(_mode: Any) -> None:
-        moved = await place_windows()
-        if moved:
-            log.info("moved %d Chrome window(s) to the active virtual desktop", moved)
-
-    return BrowserController(
-        settings,
-        on_connected=after_connect,
-        profile_launcher=prepare_profile,
-    )
+    return BrowserController(settings, profile_launcher=prepare_profile)
 
 
 def _build_summarizer(

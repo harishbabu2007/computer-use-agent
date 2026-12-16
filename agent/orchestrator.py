@@ -424,16 +424,34 @@ class AgentOrchestrator:
             retrieval_query=task if first else None,
             retrieve=first,
         )
-        messages: list[ModelMessage] = []
-        for message in selected.recent:
-            if message.role == "user" and message.content.strip():
-                messages.append(ModelMessage.simple("user", message.content))
-            elif message.role == "assistant" and message.content.strip():
-                messages.append(ModelMessage.simple("assistant", message.content))
-        if not any(item.role == "user" and task in item.text for item in messages):
-            messages.append(ModelMessage.simple("user", task))
-        messages.extend(working)
-        system = build_system_prompt(self.settings) + build_session_context(selected.summary)
+        # The current task is persisted as the newest user message. Keep earlier
+        # turns out of the live message stream: replayed as raw user/assistant
+        # messages they can hijack a new task (for example finishing an old
+        # cancelled Classroom request when the user now asks for YouTube).
+        earlier: list[Any] = list(selected.recent) + list(selected.retrieved)
+        current_ids: set[int] = set()
+        for message in reversed(earlier):
+            if message.role == "user" and message.content.strip() == task.strip():
+                current_ids.add(message.message_id)
+                break
+        seen_ids = set(current_ids)
+        transcript_lines: list[str] = []
+        for message in sorted(earlier, key=lambda item: item.message_id):
+            if message.message_id in seen_ids:
+                continue
+            seen_ids.add(message.message_id)
+            if message.role not in {"user", "assistant"} or not message.content.strip():
+                continue
+            label = "User" if message.role == "user" else "Assistant"
+            content = message.content.strip()
+            if len(content) > 2_000:
+                content = content[:1_999] + "…"
+            transcript_lines.append(f"{label}: {content}")
+        messages: list[ModelMessage] = [ModelMessage.simple("user", task), *working]
+        system = build_system_prompt(self.settings) + build_session_context(
+            selected.summary,
+            "\n".join(transcript_lines),
+        )
         return messages, system
 
     def _working_budget(self) -> int:

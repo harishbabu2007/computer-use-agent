@@ -308,6 +308,33 @@ async def test_failure_puts_provider_on_cooldown(tmp_path):
     assert router.candidates(request) == ["freellmapi"]
 
 
+async def test_single_timeout_cools_provider_down_for_a_minute(tmp_path):
+    clock = Clock()
+    slow = FakeProvider(
+        "freellmapi",
+        error=ProviderError(ErrorKind.TIMEOUT, "gateway did not answer", provider="freellmapi"),
+    )
+    router = ModelRouter({"freellmapi": slow}, settings=_settings(tmp_path), clock=clock)
+    request = ModelRequest(
+        task_type=TaskType.ACTION_SELECTION,
+        messages=[ModelMessage.simple("user", "open chrome")],
+    )
+
+    with pytest.raises(AllProvidersFailed):
+        await router.generate(request)
+    assert len(slow.calls) == 1
+    assert router.candidates(request) == []
+
+    clock.advance(59.0)
+    assert router.candidates(request) == []
+    with pytest.raises(AllProvidersFailed):
+        await router.generate(request)
+    assert len(slow.calls) == 1
+
+    clock.advance(2.0)
+    assert router.candidates(request) == ["freellmapi"]
+
+
 async def test_capability_rejection_does_not_cool_down(tmp_path):
     class Unsupported(FakeProvider):
         async def generate(self, request: ModelRequest) -> ModelResponse:

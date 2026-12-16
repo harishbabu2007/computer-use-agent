@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     freellmapi_api_key: SecretStr = Field(min_length=1)
     freellmapi_model: str = "auto"
     freellmapi_timeout_s: float = 60.0
+    # Local gateway should start streaming quickly; a stuck request fails over
+    # to Gemini instead of blocking the turn for a full minute.
+    freellmapi_first_event_timeout_s: float = Field(default=12.0, gt=0)
 
     # --- Gemini -----------------------------------------------------------
     gemini_api_key: SecretStr = Field(min_length=1)
@@ -71,6 +74,7 @@ class Settings(BaseSettings):
     chrome_automation_profile_dir: Path = Path("./data/chrome-profile")
     playwright_extension_token: SecretStr | None = None
     chrome_connect_timeout_s: float = 120.0
+    chrome_window_timeout_s: float = Field(default=6.0, gt=0)
 
     # --- Agent budgets ----------------------------------------------------
     agent_max_iterations: int = Field(default=40, ge=1, le=500)

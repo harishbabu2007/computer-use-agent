@@ -432,48 +432,43 @@ def test_build_runtime_wires_orchestrator_and_tools(tmp_path):
 
 
 class LaunchDesktop:
-    def __init__(self, running: set[str]) -> None:
-        self.running = running
+    def __init__(self, *, window_handle: int | None = 555) -> None:
         self.opened: list[tuple[str, str | None, str | None]] = []
-        self.moves = 0
+        self.window_handle = window_handle
 
     async def open_application(
         self, *, app: str, profile: str | None = None, url: str | None = None
     ) -> LaunchedApplication:
         self.opened.append((app, profile, url))
-        if app == "chrome" and profile:
-            self.running.add(profile)
-        return LaunchedApplication(app=app, executable="chrome.exe", pid=7, detail="started")
+        return LaunchedApplication(
+            app=app,
+            executable="chrome.exe",
+            pid=7,
+            window_handle=self.window_handle,
+            detail="started",
+        )
 
-    async def bring_windows_to_current_desktop(self) -> int:
-        self.moves += 1
-        return 1
 
-
-def test_browser_launcher_opens_chrome_through_windows_first(tmp_path, monkeypatch):
-    running: set[str] = set()
-    desktop = LaunchDesktop(running)
-    monkeypatch.setattr("computer.chrome_detect.running_profile_directories", lambda: set(running))
+def test_browser_launcher_always_opens_a_fresh_chrome_window(tmp_path):
+    desktop = LaunchDesktop()
     browser = _build_browser(make_settings(tmp_path), desktop)
 
     note = asyncio.run(browser._profile_launcher("Profile 3"))
 
-    assert desktop.opened == [("chrome", "Profile 3", None)]
-    assert desktop.moves == 1
-    assert "opened Chrome profile 'Profile 3' through Windows" in note
+    assert desktop.opened == [("chrome", "Profile 3", "about:blank")]
+    assert "fresh Chrome window" in note
+    assert "Profile 3" in note
+    assert "current virtual desktop" in note
 
 
-def test_browser_launcher_reuses_an_already_running_profile(tmp_path, monkeypatch):
-    running = {"Profile 3"}
-    desktop = LaunchDesktop(running)
-    monkeypatch.setattr("computer.chrome_detect.running_profile_directories", lambda: set(running))
+def test_browser_launcher_reports_when_window_handle_is_unknown(tmp_path):
+    desktop = LaunchDesktop(window_handle=None)
     browser = _build_browser(make_settings(tmp_path), desktop)
 
     note = asyncio.run(browser._profile_launcher("Profile 3"))
 
-    assert desktop.opened == []
-    assert desktop.moves == 1
-    assert "already running" in note
+    assert desktop.opened == [("chrome", "Profile 3", "about:blank")]
+    assert "through Windows" in note
 
 
 # ---------------------------------------------------------------------------

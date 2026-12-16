@@ -168,6 +168,8 @@ class LaunchedApplication(BaseModel):
     executable: str
     arguments: list[str] = Field(default_factory=list)
     pid: int | None = None
+    # Handle of the newly created top-level window (Chrome), once located.
+    window_handle: int | None = None
     detail: str = ""
 
 

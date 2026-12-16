@@ -209,8 +209,10 @@ def test_js_tool_only_registered_when_allowed(tmp_path):
 
 
 def test_profile_tools_are_registered(tmp_path):
-    names = set(build_default_registry(make_settings(tmp_path)).names())
-    assert {"browser_list_profiles", "browser_connect_profile"} <= names
+    registry = build_default_registry(make_settings(tmp_path))
+    assert {"browser_list_profiles", "browser_connect_profile"} <= set(registry.names())
+    # Choosing/opening a Chrome profile is reversible and must not prompt.
+    assert registry.risk_of("browser_connect_profile") is RiskLevel.SAFE
 
 
 async def test_browser_list_profiles_reports_the_active_profile(tmp_path):
