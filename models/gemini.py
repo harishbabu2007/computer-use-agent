@@ -32,6 +32,7 @@ from models.schemas import (
     ToolCall,
     Usage,
 )
+from models.streaming import with_idle_timeout
 
 log = logging.getLogger("agent.models.gemini")
 
@@ -45,6 +46,7 @@ class GeminiProvider(BaseModelProvider):
     def __init__(self, settings: Settings) -> None:
         self._model = settings.gemini_model
         self._fallback_model = settings.gemini_fallback_model
+        self._stream_idle_timeout = settings.model_stream_idle_timeout_s
         self._client = genai.Client(api_key=settings.gemini_api_key.get_secret_value())
         self._using_fallback = False
 
@@ -217,12 +219,17 @@ class GeminiProvider(BaseModelProvider):
         tool_calls: list[ToolCall] = []
         finish_name = ""
         try:
-            stream = await self._client.aio.models.generate_content_stream(
-                model=model,
-                contents=self._to_contents(request.messages),
-                config=self._build_config(request),
-            )
-            async for chunk in stream:
+            async with asyncio.timeout(max(5.0, request.timeout_s)):
+                stream = await self._client.aio.models.generate_content_stream(
+                    model=model,
+                    contents=self._to_contents(request.messages),
+                    config=self._build_config(request),
+                )
+            async for chunk in with_idle_timeout(
+                stream,
+                idle_timeout_s=self._stream_idle_timeout,
+                provider=self.name,
+            ):
                 candidates = chunk.candidates or []
                 if candidates:
                     candidate = candidates[0]

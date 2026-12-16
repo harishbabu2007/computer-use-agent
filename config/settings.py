@@ -79,6 +79,7 @@ class Settings(BaseSettings):
     agent_max_recovery_attempts: int = Field(default=3, ge=0, le=20)
     agent_max_task_seconds: float = Field(default=900.0, gt=0)
     model_request_timeout_s: float = Field(default=60.0, gt=0)
+    model_stream_idle_timeout_s: float = Field(default=30.0, gt=0)
     model_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     tool_timeout_s: float = Field(default=20.0, gt=0)
     routing_policy: str | None = None

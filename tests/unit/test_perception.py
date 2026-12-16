@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 
+from computer.chrome_detect import ChromeProfile
 from computer.types import (
     BrowserPageInfo,
     BrowserTabInfo,
@@ -70,8 +71,10 @@ class FakeBrowser:
             BrowserTabInfo(index=1, url="https://example.com/inbox", title="Inbox", active=True),
         ]
         self.capture_calls = 0
+        self.snapshot_calls = 0
 
     async def snapshot(self, *, max_chars: int = 20_000) -> BrowserPageInfo:
+        self.snapshot_calls += 1
         return self.page
 
     async def list_tabs(self) -> list[BrowserTabInfo]:
@@ -93,6 +96,46 @@ def observer(tmp_path, **overrides):
     desktop = FakeDesktop()
     browser = FakeBrowser()
     return Observer(settings, desktop=desktop, browser=browser), desktop, browser
+
+
+# ---------------------------------------------------------------------------
+# Browser setup (before connecting)
+# ---------------------------------------------------------------------------
+
+
+def test_browser_setup_lists_profiles_without_connecting(tmp_path):
+    walker, _, browser = observer(tmp_path)
+    browser.ready = False
+    browser.active_profile = "Default"
+    browser.profiles = lambda: [
+        ChromeProfile("Default", "Person 1", "enabled"),
+        ChromeProfile("Profile 3", "iitj.ac.in", "enabled"),
+    ]
+
+    text = walker.browser_setup()
+
+    assert "Chrome is not connected yet" in text
+    assert "Profile 3 — iitj.ac.in" in text
+    assert "<- configured" in text
+    assert "browser_connect_profile" in text
+    assert "through Windows" in text
+    assert "desktop_open_application" in text
+    assert browser.snapshot_calls == 0
+
+
+def test_browser_setup_survives_a_broken_profile_listing(tmp_path):
+    walker, _, browser = observer(tmp_path)
+    browser.active_profile = "Default"
+
+    def boom():
+        raise RuntimeError("profile scan exploded")
+
+    browser.profiles = boom
+
+    text = walker.browser_setup()
+
+    assert "Chrome is not connected yet" in text
+    assert "No Chrome profiles could be listed" in text
 
 
 # ---------------------------------------------------------------------------

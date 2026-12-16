@@ -41,6 +41,7 @@ from models.schemas import (
     ToolCall,
     Usage,
 )
+from models.streaming import with_idle_timeout
 
 log = logging.getLogger("agent.models.freellmapi")
 
@@ -63,6 +64,7 @@ class FreeLLMAPIProvider(BaseModelProvider):
         self._base_url = settings.freellmapi_base_url
         self._default_model = settings.freellmapi_model
         self._timeout = settings.freellmapi_timeout_s
+        self._stream_idle_timeout = settings.model_stream_idle_timeout_s
         self._client = AsyncOpenAI(
             api_key=settings.freellmapi_api_key.get_secret_value(),
             base_url=self._base_url,
@@ -254,8 +256,13 @@ class FreeLLMAPIProvider(BaseModelProvider):
         buffer: dict[int, dict[str, Any]] = {}
         finish: str | None = None
         try:
-            stream = await self._client.chat.completions.create(**payload)
-            async for chunk in stream:
+            async with asyncio.timeout(max(5.0, request.timeout_s)):
+                stream = await self._client.chat.completions.create(**payload)
+            async for chunk in with_idle_timeout(
+                stream,
+                idle_timeout_s=self._stream_idle_timeout,
+                provider=self.name,
+            ):
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]

@@ -492,15 +492,28 @@ class AgentOrchestrator:
         return any(message.images for message in messages)
 
     # --- initial observation ---------------------------------------------
+    def _browser_initial(self) -> ModelMessage | None:
+        """Start with profile setup instead of silently connecting a profile."""
+        browser = self.observer.browser
+        if browser is not None and not bool(getattr(browser, "ready", True)):
+            return ModelMessage.simple("user", self.observer.browser_setup())
+        return None
+
     async def _initial_message(self, task: str) -> ModelMessage | None:
         wants_browser = bool(_WEB_TASK_RE.search(task))
         browser = self.observer.browser if wants_browser else None
         try:
             if browser is not None:
+                setup = self._browser_initial()
+                if setup is not None:
+                    return setup
                 return (await self.observer.observe_browser()).to_message()
             if self.observer.desktop is not None:
                 return (await self.observer.observe_desktop()).to_message()
             if self.observer.browser is not None:
+                setup = self._browser_initial()
+                if setup is not None:
+                    return setup
                 return (await self.observer.observe_browser()).to_message()
         except Exception as exc:
             log.warning("initial observation failed: %s", exc)

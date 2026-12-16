@@ -908,3 +908,67 @@ async def test_connected_hook_failure_does_not_break_the_connection(tmp_path):
 def test_tab_model_defaults():
     tab = BrowserTabInfo(index=0)
     assert tab.active is False and tab.url == ""
+
+
+# ---------------------------------------------------------------------------
+# Windows-first profile launch
+# ---------------------------------------------------------------------------
+
+
+def build_with_launcher(tmp_path: Path, chromium: FakeChromium, launcher, *, profile="Profile 3"):
+    settings = make_settings(tmp_path, chrome_profile_dir=profile)
+    playwright = FakePlaywright(chromium)
+    controller = BrowserController(
+        settings,
+        playwright_factory=factory_for(playwright),
+        chrome_probe=lambda **_: profile_info(tmp_path),
+        profile_launcher=launcher,
+    )
+    return controller, playwright
+
+
+async def test_profile_launcher_opens_the_window_before_connecting(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    seen: list[str] = []
+
+    async def launcher(profile: str) -> str:
+        seen.append(profile)
+        return "opened"
+
+    controller, _ = build_with_launcher(tmp_path, chromium, launcher)
+    await controller.start()
+
+    assert seen == ["Profile 3"]
+    assert chromium.connect_calls[0]["endpoint"].startswith("extension://chrome/Profile%203")
+    assert controller.ready is True
+
+
+async def test_profile_launcher_is_used_for_a_mid_task_switch(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+    seen: list[str] = []
+
+    async def launcher(profile: str) -> str:
+        seen.append(profile)
+        return ""
+
+    controller, _ = build_with_launcher(tmp_path, chromium, launcher)
+    await controller.use_profile("iitj.ac.in")
+
+    assert seen == ["Profile 3"]
+    assert controller.active_profile == "Profile 3"
+
+
+async def test_profile_launcher_failure_does_not_block_the_connection(tmp_path):
+    context, _, _ = page_with_extension_tab()
+    chromium = FakeChromium(browser=FakeBrowser([context]))
+
+    async def launcher(profile: str) -> str:
+        raise RuntimeError("chrome.exe could not start")
+
+    controller, _ = build_with_launcher(tmp_path, chromium, launcher)
+    await controller.start()
+
+    assert controller.ready is True
+    assert controller.mode is ChromeMode.EXTENSION

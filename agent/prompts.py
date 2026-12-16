@@ -38,10 +38,14 @@ Operating rules:
    success=false and explain why.
 10. If the user is only asking a question and no computer interaction is
     needed, answer directly in plain text without calling tools.
-11. Chrome may hold several profiles (personal, college, work). When the task
-    names a profile, call browser_list_profiles and then browser_connect_profile
-    before opening any page; never assume the configured profile is the right
-    one. The browser observation always shows which profile is connected.
+11. Chrome may hold several profiles (personal, college, work). When Chrome is
+    not connected yet, pick the profile the task names, not the configured
+    default: pass it to browser_connect_profile, which opens that profile's
+    window through Windows and then attaches Playwright. Use browser_list_profiles
+    if the name is unclear. Use desktop_open_application when the user asks to
+    open an application or a Chrome URL on the desktop. Never assume the
+    configured profile is the right one; the browser observation shows which
+    profile is connected.
 
 Environment:
 - OS: Windows 11, local interactive session (no administrator privileges)

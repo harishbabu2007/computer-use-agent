@@ -14,6 +14,7 @@ from computer.types import (
     BackendErrorKind,
     BrowserPageInfo,
     BrowserTabInfo,
+    LaunchedApplication,
     ScreenCapture,
     WindowInfo,
 )
@@ -45,6 +46,18 @@ class FakeDesktop:
     async def list_windows(self, *, include_minimized: bool = True) -> list[WindowInfo]:
         self.calls.append(("list_windows", {"include_minimized": include_minimized}))
         return [WindowInfo(handle=1, title="Notepad", is_foreground=True)]
+
+    async def open_application(
+        self, *, app: str, profile: str | None = None, url: str | None = None
+    ) -> LaunchedApplication:
+        self.calls.append(("open_application", {"app": app, "profile": profile, "url": url}))
+        return LaunchedApplication(
+            app=app,
+            executable="C:/Program Files/Google/Chrome/Application/chrome.exe",
+            arguments=[f"--profile-directory={profile}"] if profile else [],
+            pid=99,
+            detail=f"started {app}",
+        )
 
 
 class FakeBrowser:
@@ -152,6 +165,42 @@ def test_catalogue_contains_core_tools_and_sanitised_schemas(tmp_path):
         assert "$defs" not in str(schema.parameters)
         assert schema.parameters.get("type") == "object"
         assert schema.description
+
+
+async def test_desktop_open_application_starts_chrome_in_a_profile(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="desktop_open_application",
+        arguments={"app": "chrome", "profile": "Profile 3"},
+        ctx=ctx(settings, desktop=desktop),
+    )
+
+    assert result.ok
+    assert result.data["app"] == "chrome"
+    assert result.data["pid"] == 99
+    assert desktop.calls == [
+        ("open_application", {"app": "chrome", "profile": "Profile 3", "url": None})
+    ]
+
+
+async def test_desktop_open_application_rejects_profile_for_other_apps(tmp_path):
+    settings = make_settings(tmp_path)
+    desktop = FakeDesktop()
+
+    result = await build_default_registry(settings).execute(
+        tool_call_id="c1",
+        name="desktop_open_application",
+        arguments={"app": "notepad", "profile": "Default"},
+        ctx=ctx(settings, desktop=desktop),
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "only apply to Chrome" in str(result.error.detail)
+    assert desktop.calls == []
 
 
 def test_js_tool_only_registered_when_allowed(tmp_path):

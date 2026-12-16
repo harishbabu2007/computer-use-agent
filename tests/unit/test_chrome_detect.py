@@ -15,7 +15,9 @@ from computer.chrome_detect import (
     ChromeInfo,
     extension_status,
     list_profiles,
+    profile_from_cmdline,
     resolve_profile,
+    running_profile_directories,
 )
 from config.defaults import CHROME_EXTENSION_ID
 
@@ -212,3 +214,31 @@ def test_resolve_profile_without_any_profiles_explains_itself(tmp_path):
         resolve_profile(_multi_info(tmp_path, []), "Default")
 
     assert "no Chrome profiles" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Running browsers
+# ---------------------------------------------------------------------------
+
+
+def test_profile_from_cmdline_handles_spaces_and_quotes():
+    assert (
+        profile_from_cmdline(["chrome.exe", "--profile-directory=Profile 3", "--new-window"])
+        == "Profile 3"
+    )
+    assert profile_from_cmdline(["chrome.exe", "--profile-directory", "Default"]) == "Default"
+    assert profile_from_cmdline(["chrome.exe", '--profile-directory="Profile 1"']) == "Profile 1"
+    assert profile_from_cmdline(["chrome.exe", "--type=renderer"]) is None
+    assert profile_from_cmdline([]) is None
+
+
+def test_running_profile_directories_reads_the_browser_processes(monkeypatch):
+    commands = [
+        ["chrome.exe", "--profile-directory=Profile 3", "--source-shortcut-location=taskbar"],
+        ["chrome.exe", "--profile-directory=Default"],
+        ["chrome.exe", "--profile-directory=Profile 3"],
+        ["chrome.exe"],
+    ]
+    monkeypatch.setattr("computer.chrome_detect._chrome_browser_cmdlines", lambda: commands)
+
+    assert running_profile_directories() == {"Default", "Profile 3"}

@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from agent.hooks import AgentHooks
 from agent.orchestrator import AgentOrchestrator
+from computer.chrome_detect import ChromeProfile
 from computer.types import (
     BrowserPageInfo,
     BrowserTabInfo,
@@ -129,11 +130,21 @@ class FakeDesktop:
 
 
 class FakeBrowser:
+    ready = True
+
     def __init__(self, *, snapshot_error: Exception | None = None) -> None:
         self.snapshot_error = snapshot_error
         self.snapshot_calls = 0
         self.screenshot_calls = 0
         self.capture = screen_capture(b"browser-shot")
+        self.active_profile = "Default"
+        self._profiles: list[Any] = [
+            ChromeProfile("Default", "Person 1", "enabled"),
+            ChromeProfile("Profile 3", "iitj.ac.in", "enabled"),
+        ]
+
+    def profiles(self) -> list[Any]:
+        return self._profiles
 
     async def snapshot(self, *, max_chars: int = 20_000) -> BrowserPageInfo:
         self.snapshot_calls += 1
@@ -370,6 +381,23 @@ async def test_initial_observation_failure_degrades_to_a_note(env):
     assert result.stop_reason == "answer"
     texts = [message.text for message in e.router.requests[0].messages]
     assert any("Initial observation was unavailable" in text for text in texts)
+
+
+async def test_unconnected_browser_starts_with_profile_setup(env):
+    browser = FakeBrowser()
+    browser.ready = False
+    e = env(turns=[text_turn("Which profile?")], browser=browser)
+
+    result = await e.orchestrator.run(e.session.session_id, "open the college portal")
+
+    assert result.stop_reason == "answer"
+    # Choosing a profile must not silently connect the configured one first.
+    assert browser.snapshot_calls == 0
+    texts = [message.text for message in e.router.requests[0].messages]
+    setup = next(text for text in texts if "Chrome is not connected yet" in text)
+    assert "Profile 3 — iitj.ac.in" in setup
+    assert "browser_connect_profile" in setup
+    assert "through Windows" in setup
 
 
 # ---------------------------------------------------------------------------

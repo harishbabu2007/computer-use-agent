@@ -22,7 +22,8 @@ from cli.hotkey import MOD_ALT, MOD_CONTROL, MOD_SHIFT, parse_hotkey
 from cli.interface import InteractiveShell
 from cli.maintenance import purge_screenshots
 from cli.render import Renderer
-from cli.runtime import build_runtime
+from cli.runtime import _build_browser, build_runtime
+from computer.types import LaunchedApplication
 from config.settings import Settings
 from memory.message_store import MessageStore
 from memory.models import Session
@@ -423,6 +424,56 @@ def test_build_runtime_wires_orchestrator_and_tools(tmp_path):
         assert active.session_id == runtime.sessions.get_active().session_id
     finally:
         asyncio.run(runtime.aclose())
+
+
+# ---------------------------------------------------------------------------
+# Windows-first Chrome launch
+# ---------------------------------------------------------------------------
+
+
+class LaunchDesktop:
+    def __init__(self, running: set[str]) -> None:
+        self.running = running
+        self.opened: list[tuple[str, str | None, str | None]] = []
+        self.moves = 0
+
+    async def open_application(
+        self, *, app: str, profile: str | None = None, url: str | None = None
+    ) -> LaunchedApplication:
+        self.opened.append((app, profile, url))
+        if app == "chrome" and profile:
+            self.running.add(profile)
+        return LaunchedApplication(app=app, executable="chrome.exe", pid=7, detail="started")
+
+    async def bring_windows_to_current_desktop(self) -> int:
+        self.moves += 1
+        return 1
+
+
+def test_browser_launcher_opens_chrome_through_windows_first(tmp_path, monkeypatch):
+    running: set[str] = set()
+    desktop = LaunchDesktop(running)
+    monkeypatch.setattr("computer.chrome_detect.running_profile_directories", lambda: set(running))
+    browser = _build_browser(make_settings(tmp_path), desktop)
+
+    note = asyncio.run(browser._profile_launcher("Profile 3"))
+
+    assert desktop.opened == [("chrome", "Profile 3", None)]
+    assert desktop.moves == 1
+    assert "opened Chrome profile 'Profile 3' through Windows" in note
+
+
+def test_browser_launcher_reuses_an_already_running_profile(tmp_path, monkeypatch):
+    running = {"Profile 3"}
+    desktop = LaunchDesktop(running)
+    monkeypatch.setattr("computer.chrome_detect.running_profile_directories", lambda: set(running))
+    browser = _build_browser(make_settings(tmp_path), desktop)
+
+    note = asyncio.run(browser._profile_launcher("Profile 3"))
+
+    assert desktop.opened == []
+    assert desktop.moves == 1
+    assert "already running" in note
 
 
 # ---------------------------------------------------------------------------

@@ -182,10 +182,16 @@ extension mode is the default and the only one that sees your normal sessions.
    shows the profiles and `browser_connect_profile` reconnects to the one the
    user named (for example "college" or "iitj.ac.in"). Profile switching is
    extension-only, and it never falls back to CDP or an isolated launch.
-4. Keep Chrome running, then start the agent. The first connection opens a
-   Playwright "connect" tab in that profile. Select the tabs to share and
-   approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S` (default 120 s).
-5. Optional: open the extension's options → **Manage clients**, generate a
+4. You do not have to start Chrome first. When the agent needs a profile that
+   is not running, it opens the real `chrome.exe --profile-directory=<dir>`
+   **through Windows**, brings that window to your current virtual desktop, and
+   only then attaches Playwright. `desktop_open_application` exposes the same
+   launcher for Chrome, Notepad, Explorer, Calculator and Paint; there is no
+   shell and no free-form command line.
+5. The connection opens a Playwright "connect" tab in that profile. Select the
+   tabs to share and approve. The agent waits up to `CHROME_CONNECT_TIMEOUT_S`
+   (default 120 s).
+6. Optional: open the extension's options → **Manage clients**, generate a
    token, and set `PLAYWRIGHT_EXTENSION_TOKEN`. With a token, connections no
    longer require the approval page. Treat it as a secret.
 
@@ -350,7 +356,7 @@ Key groups:
 | FreeLLMAPI | `FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `FREELLMAPI_MODEL`, `FREELLMAPI_TIMEOUT_S` |
 | Gemini | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` |
 | Chrome | `CHROME_CONNECTION_MODE`, `CHROME_PROFILE_DIR`, `CHROME_EXECUTABLE_PATH`, `CHROME_USER_DATA_DIR`, `CHROME_CDP_URL`, `CHROME_AUTOMATION_PROFILE_DIR`, `PLAYWRIGHT_EXTENSION_TOKEN`, `CHROME_CONNECT_TIMEOUT_S` |
-| Budgets | `AGENT_MAX_ITERATIONS`, `AGENT_MAX_ACTIONS`, `AGENT_MAX_BATCH_ACTIONS`, `AGENT_MAX_RECOVERY_ATTEMPTS`, `AGENT_MAX_TASK_SECONDS`, `MODEL_REQUEST_TIMEOUT_S`, `MODEL_TEMPERATURE`, `TOOL_TIMEOUT_S` |
+| Budgets | `AGENT_MAX_ITERATIONS`, `AGENT_MAX_ACTIONS`, `AGENT_MAX_BATCH_ACTIONS`, `AGENT_MAX_RECOVERY_ATTEMPTS`, `AGENT_MAX_TASK_SECONDS`, `MODEL_REQUEST_TIMEOUT_S`, `MODEL_STREAM_IDLE_TIMEOUT_S`, `MODEL_TEMPERATURE`, `TOOL_TIMEOUT_S` |
 | Perception | `VISION_MODE`, `SCREENSHOT_MAX_EDGE`, `SCREENSHOT_JPEG_QUALITY`, `UI_TREE_MAX_NODES`, `UI_TREE_MAX_DEPTH`, `UI_NAME_MAX_CHARS`, `OCR_ENABLED`, `BROWSER_ALLOW_JS_EVAL` |
 | Memory | `DB_PATH`, `CONTEXT_BUDGET_TOKENS`, `CONTEXT_KEEP_RECENT_MESSAGES`, `SCREENSHOT_RETENTION_HOURS` |
 | Safety/logging | `SAFETY_MODE`, `DRY_RUN`, `EMERGENCY_HOTKEY`, `LOG_LEVEL`, `LOG_DIR` |
@@ -455,6 +461,17 @@ before connecting and reports it instead of opening that page.
 **Connection hangs on the approval page** — approve the tab selection in Chrome
 within `CHROME_CONNECT_TIMEOUT_S`, or create an extension token and set
 `PLAYWRIGHT_EXTENSION_TOKEN`.
+
+**A task goes silent for a long time** — a provider stream that stops sending is
+now cut off after `MODEL_STREAM_IDLE_TIMEOUT_S` (default 30 s). If no text was
+shown yet, the router falls back to the other provider. Look for
+`stream sent no data` in `logs/agent.jsonl` to confirm which provider stalled.
+
+**Chrome uses the wrong profile or opens on another desktop** — when the task
+names a profile, the agent passes it to `browser_connect_profile`, which opens
+`chrome.exe --profile-directory=<dir>` through Windows and moves that window to
+the virtual desktop you are using before Playwright attaches. Name the profile
+explicitly (for example "use iitj.ac.in") if the task is ambiguous.
 
 **`No Windows console found`** — run from Windows Terminal, PowerShell or
 `cmd.exe`, not from a redirected/non-interactive process.

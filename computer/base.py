@@ -13,6 +13,7 @@ from computer.types import (
     BrowserPageInfo,
     BrowserTabInfo,
     Direction,
+    LaunchedApplication,
     MouseButton,
     Rect,
     ScreenCapture,
@@ -88,6 +89,14 @@ class DesktopBackend(Protocol):
     async def switch_virtual_desktop(
         self, *, index: int | None = None, direction: str | None = None
     ) -> VirtualDesktopInfo: ...
+
+    async def open_application(
+        self,
+        *,
+        app: str,
+        profile: str | None = None,
+        url: str | None = None,
+    ) -> LaunchedApplication: ...
 
 
 @runtime_checkable

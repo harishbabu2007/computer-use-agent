@@ -153,6 +153,50 @@ class Observer:
         )
 
     # --- browser ----------------------------------------------------------
+    def browser_setup(self) -> str:
+        """Describe Chrome profiles without connecting to one.
+
+        Auto-connecting the configured profile before the model has read the
+        task is what made "use my college profile" run in the wrong profile.
+        The model now chooses and opens the profile itself.
+        """
+        browser = self.browser
+        configured = ""
+        profiles: list[Any] = []
+        if browser is not None:
+            try:
+                configured = str(getattr(browser, "active_profile", "") or "")
+            except Exception:
+                configured = ""
+            try:
+                lister = getattr(browser, "profiles", None)
+                if callable(lister):
+                    profiles = list(lister())
+            except Exception:
+                log.debug("could not list Chrome profiles during setup", exc_info=True)
+
+        lines = ["Chrome is not connected yet. Choose a profile before touching the web."]
+        if profiles:
+            lines.append("Profiles found (directory — Chrome name, extension state):")
+            for entry in profiles:
+                marker = "  <- configured" if entry.directory == configured else ""
+                lines.append(f"  - {entry.describe()}{marker}")
+        else:
+            lines.append(
+                "No Chrome profiles could be listed; browser_list_profiles retries the scan."
+            )
+        lines.append(f"Configured profile: {configured or 'Default'}.")
+        lines.append(
+            "If the task names a profile (for example 'college', 'work' or a person), "
+            "pass it to browser_connect_profile(profile='<directory>'): the agent opens "
+            "that profile's window through Windows first and then attaches Playwright. "
+            "Use desktop_open_application(app='chrome', profile=...) when the user asks to "
+            "open Chrome or a URL on the desktop. If the task names no profile, connect "
+            "the configured one. After connecting, continue with browser_snapshot or "
+            "browser_open."
+        )
+        return "\n".join(lines)
+
     async def observe_browser(
         self,
         *,

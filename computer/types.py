@@ -161,6 +161,16 @@ class BrowserPageInfo(BaseModel):
     profile_name: str = ""
 
 
+class LaunchedApplication(BaseModel):
+    """Result of starting one allowlisted Windows application."""
+
+    app: str
+    executable: str
+    arguments: list[str] = Field(default_factory=list)
+    pid: int | None = None
+    detail: str = ""
+
+
 class BrowserTargetKind(StrEnum):
     TEXT = "text"
     ROLE = "role"

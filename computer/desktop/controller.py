@@ -6,7 +6,7 @@ import logging
 import time
 
 from computer.base import DesktopBackend
-from computer.desktop import keyboard, mouse, screenshot, virtual_desktop, windows
+from computer.desktop import apps, keyboard, mouse, screenshot, virtual_desktop, windows
 from computer.desktop.accessibility import UiTreeReader
 from computer.desktop.dpi import enable_dpi_awareness
 from computer.desktop.worker import ComWorker
@@ -15,6 +15,7 @@ from computer.types import (
     BackendError,
     BackendErrorKind,
     Direction,
+    LaunchedApplication,
     MouseButton,
     Rect,
     ScreenCapture,
@@ -123,8 +124,35 @@ class DesktopController(DesktopBackend):
             virtual_desktop.bring_windows_to_current_desktop, processes=processes
         )
 
+    async def open_application(
+        self,
+        *,
+        app: str,
+        profile: str | None = None,
+        url: str | None = None,
+    ) -> LaunchedApplication:
+        return await self._worker.run(self._open_application, app, profile, url)
+
     async def aclose(self) -> None:
         self._worker.shutdown()
+
+    # --- worker-thread implementations -----------------------------------
+    def _open_application(
+        self, app: str, profile: str | None, url: str | None
+    ) -> LaunchedApplication:
+        try:
+            return apps.launch(
+                app,
+                profile=profile,
+                url=url,
+                chrome_executable=self.settings.chrome_executable_path,
+            )
+        except FileNotFoundError as exc:
+            raise BackendError(BackendErrorKind.UNAVAILABLE, str(exc)) from exc
+        except ValueError as exc:
+            raise BackendError(BackendErrorKind.INVALID_STATE, str(exc)) from exc
+        except OSError as exc:
+            raise BackendError(BackendErrorKind.FAILED, str(exc)) from exc
 
     # --- worker-thread implementations -----------------------------------
     def _capture(self, region: Rect | None) -> ScreenCapture:

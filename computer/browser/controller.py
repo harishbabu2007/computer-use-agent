@@ -56,6 +56,7 @@ log = logging.getLogger("agent.browser.controller")
 PlaywrightFactory = Callable[[], Awaitable[Any]]
 ChromeProbe = Callable[..., ChromeInfo]
 ConnectedHook = Callable[[ChromeMode], Awaitable[None]]
+ProfileLauncher = Callable[[str], Awaitable[str | None]]
 
 _CLIENT_NAME = "personal-agent"
 _TAB_GROUP_TITLE = "personal-agent"
@@ -132,6 +133,7 @@ class BrowserController(BrowserBackend):
         playwright_factory: PlaywrightFactory | None = None,
         chrome_probe: ChromeProbe | None = None,
         on_connected: ConnectedHook | None = None,
+        profile_launcher: ProfileLauncher | None = None,
     ) -> None:
         self.settings = settings
         self.ready = False
@@ -140,6 +142,7 @@ class BrowserController(BrowserBackend):
         self._factory = playwright_factory or _default_playwright_factory
         self._chrome_probe = chrome_probe or detect_chrome
         self._on_connected = on_connected
+        self._profile_launcher = profile_launcher
         self._playwright: Any = None
         self._browser: Any = None
         self._context: Any = None
@@ -584,6 +587,7 @@ class BrowserController(BrowserBackend):
             log.warning("could not verify the Playwright Extension in profile '%s'", profile)
         self._connected_profile = profile
         self._connected_profile_name = names.get(profile, "")
+        await self._prepare_profile(profile)
         endpoint = self._extension_endpoint(info, profile)
         log.info("connecting to Chrome profile '%s' via the Playwright Extension", profile)
         browser = await self._playwright.chromium.connect_over_cdp(
@@ -780,6 +784,29 @@ class BrowserController(BrowserBackend):
         except Exception:
             log.warning("post-connect window placement failed", exc_info=True)
 
+    async def _prepare_profile(self, profile: str) -> None:
+        """Open a Chrome window for this profile through Windows before Playwright.
+
+        The launcher is supplied by the runtime and starts the real chrome.exe
+        with ``--profile-directory`` (and brings the window to the active
+        virtual desktop). It is best-effort: if it fails, Playwright may still
+        be able to reach the profile, so the connection attempt continues.
+        """
+        if self._profile_launcher is None:
+            return
+        try:
+            note = await self._profile_launcher(profile)
+        except Exception:
+            log.warning(
+                "could not open a Chrome window for profile '%s' through Windows; "
+                "letting Playwright try",
+                profile,
+                exc_info=True,
+            )
+            return
+        if note:
+            log.info("%s", note)
+
     async def _reset_connection(self) -> None:
         """Drop the Playwright connection so the next start connects afresh."""
         await self._stop_playwright()
@@ -815,4 +842,4 @@ class BrowserController(BrowserBackend):
         return self.settings.vision_mode is not VisionMode.OFF
 
 
-__all__ = ["BrowserController", "ChromeProbe", "PlaywrightFactory"]
+__all__ = ["BrowserController", "ChromeProbe", "PlaywrightFactory", "ProfileLauncher"]

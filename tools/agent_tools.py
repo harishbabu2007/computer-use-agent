@@ -32,6 +32,7 @@ log = logging.getLogger("agent.tools.actions")
 
 _ARIA_PREVIEW_CHARS = 20_000
 _URL_RE = re.compile(r"^(https?://|file://|about:)[^\s]+$", re.IGNORECASE)
+_APP_URL_RE = re.compile(r"^(https?://|about:)[^\s]+$", re.IGNORECASE)
 
 
 class _Args(BaseModel):
@@ -143,6 +144,38 @@ class VirtualDesktopArgs(_Args):
     def _one(self) -> Self:
         if (self.index is None) == (self.direction is None):
             raise ValueError("provide exactly one of 'index' or 'direction'")
+        return self
+
+
+class OpenApplicationArgs(_Args):
+    app: Literal["chrome", "notepad", "explorer", "calculator", "paint"] = Field(
+        description="Application to start. This is the complete allowlist."
+    )
+    profile: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description=(
+            "Chrome only: profile directory to open, for example 'Default' or "
+            "'Profile 3'. Use the directory from browser_list_profiles."
+        ),
+    )
+    url: str | None = Field(
+        default=None,
+        max_length=2048,
+        description="Chrome only: page to open in the new window (http, https or about).",
+    )
+
+    @model_validator(mode="after")
+    def _chrome_only(self) -> Self:
+        if self.app != "chrome" and (self.profile or self.url):
+            raise ValueError("'profile' and 'url' only apply to Chrome")
+        if self.profile and not re.fullmatch(r"[A-Za-z0-9 ._-]{1,64}", self.profile):
+            raise ValueError(
+                "profile must be a Chrome profile directory such as 'Default' or 'Profile 3'"
+            )
+        if self.url and not _APP_URL_RE.match(self.url):
+            raise ValueError("url must start with http://, https:// or about:")
         return self
 
 
@@ -425,6 +458,18 @@ async def _virtual_desktop(args: VirtualDesktopArgs, ctx: ToolContext) -> dict[s
     return info.model_dump(mode="json")
 
 
+async def _open_application(args: OpenApplicationArgs, ctx: ToolContext) -> dict[str, Any]:
+    desktop = _desktop(ctx)
+    opener = getattr(desktop, "open_application", None)
+    if not callable(opener):
+        raise ToolError(
+            ToolErrorKind.UNAVAILABLE,
+            "this desktop backend cannot start applications",
+        )
+    launched = await opener(app=args.app, profile=args.profile, url=args.url)
+    return launched.model_dump(mode="json")
+
+
 # ---------------------------------------------------------------------------
 # Browser handlers
 # ---------------------------------------------------------------------------
@@ -689,6 +734,20 @@ def desktop_tools() -> list[Tool]:
             description="Switch to a virtual desktop by index or move one desktop left/right.",
             args_model=VirtualDesktopArgs,
             handler=_virtual_desktop,
+            risk=RiskLevel.SAFE,
+            requires="desktop",
+        ),
+        Tool(
+            name="desktop_open_application",
+            description=(
+                "Start an allowlisted Windows application: chrome, notepad, explorer, "
+                "calculator or paint. For Chrome, pass the profile directory to open that "
+                "profile (for example 'Profile 3'). Prefer browser_connect_profile when the "
+                "task is about web pages: it opens Chrome through Windows first, then attaches "
+                "Playwright to the same profile."
+            ),
+            args_model=OpenApplicationArgs,
+            handler=_open_application,
             risk=RiskLevel.SAFE,
             requires="desktop",
         ),

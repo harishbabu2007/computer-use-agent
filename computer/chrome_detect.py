@@ -7,11 +7,14 @@ used by `doctor` and the browser controller.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.defaults import CHROME_EXTENSION_ID
+
+log = logging.getLogger("agent.chrome.detect")
 
 _EXE_CANDIDATES = (
     r"Google\Chrome\Application\chrome.exe",
@@ -116,6 +119,58 @@ def _chrome_running() -> bool:
     except Exception:
         return False
     return False
+
+
+def profile_from_cmdline(cmdline: list[str] | tuple[str, ...]) -> str | None:
+    """Extract ``--profile-directory=`` from one Chrome command line.
+
+    psutil keeps ``--profile-directory=Profile 3`` as a single argument, so the
+    value may contain spaces and must not be split on whitespace.
+    """
+    parts = [str(part) for part in cmdline]
+    for index, part in enumerate(parts):
+        lowered = part.casefold()
+        if lowered.startswith("--profile-directory="):
+            value = part.split("=", 1)[1].strip().strip("\"'")
+            return value or None
+        if lowered == "--profile-directory" and index + 1 < len(parts):
+            value = parts[index + 1].strip().strip("\"'")
+            return value or None
+    return None
+
+
+def _chrome_browser_cmdlines() -> list[list[str]]:
+    """Command lines of Chrome browser processes (not renderer/GPU children)."""
+    try:
+        import psutil
+    except Exception:  # pragma: no cover - psutil is a dependency
+        return []
+    commands: list[list[str]] = []
+    for process in psutil.process_iter(["name", "cmdline"]):
+        try:
+            name = (process.info.get("name") or "").lower()
+            if name not in {"chrome.exe", "chrome"}:
+                continue
+            cmdline = [str(part) for part in (process.info.get("cmdline") or [])]
+        except Exception:
+            continue
+        if not cmdline or any(part.startswith("--type=") for part in cmdline):
+            continue
+        commands.append(cmdline)
+    return commands
+
+
+def running_profile_directories() -> set[str]:
+    """Chrome profile directories that currently have a browser process."""
+    found: set[str] = set()
+    try:
+        for cmdline in _chrome_browser_cmdlines():
+            profile = profile_from_cmdline(cmdline)
+            if profile:
+                found.add(profile)
+    except Exception:
+        log.debug("could not inspect running Chrome processes", exc_info=True)
+    return found
 
 
 def _file_version(path: Path) -> str | None:
