@@ -8,6 +8,8 @@ structured output.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
 import time
 import uuid
@@ -85,7 +87,8 @@ class GeminiProvider(BaseModelProvider):
             for call in message.tool_calls:
                 parts.append(
                     types.Part(
-                        function_call=types.FunctionCall(name=call.name, args=call.arguments)
+                        function_call=types.FunctionCall(name=call.name, args=call.arguments),
+                        thought_signature=_decode_signature(call.signature),
                     )
                 )
             if not parts:
@@ -166,25 +169,18 @@ class GeminiProvider(BaseModelProvider):
             if getattr(part, "text", None) and not getattr(part, "thought", False)
         ]
         tool_calls: list[ToolCall] = []
-        function_calls = getattr(response, "function_calls", None) or []
-        for call in function_calls:
+        for part in parts:
+            call = getattr(part, "function_call", None)
+            if not call:
+                continue
             tool_calls.append(
                 ToolCall(
                     id=f"gemini-{uuid.uuid4().hex[:12]}",
                     name=call.name or "",
                     arguments=dict(call.args or {}),
+                    signature=_encode_signature(getattr(part, "thought_signature", None)),
                 )
             )
-        if not tool_calls:
-            for part in parts:
-                if getattr(part, "function_call", None):
-                    tool_calls.append(
-                        ToolCall(
-                            id=f"gemini-{uuid.uuid4().hex[:12]}",
-                            name=part.function_call.name or "",
-                            arguments=dict(part.function_call.args or {}),
-                        )
-                    )
 
         raw_finish = getattr(candidate, "finish_reason", None)
         finish_name = getattr(raw_finish, "name", str(raw_finish or "")).upper()
@@ -247,6 +243,9 @@ class GeminiProvider(BaseModelProvider):
                                     id=f"gemini-{uuid.uuid4().hex[:12]}",
                                     name=part.function_call.name or "",
                                     arguments=dict(part.function_call.args or {}),
+                                    signature=_encode_signature(
+                                        getattr(part, "thought_signature", None)
+                                    ),
                                 )
                             )
         except Exception as exc:
@@ -332,6 +331,24 @@ class GeminiProvider(BaseModelProvider):
         if not self._using_fallback:
             log.warning("Gemini switching to fallback model %s", self._fallback_model)
             self._using_fallback = True
+
+
+def _encode_signature(value: Any) -> str | None:
+    """Base64 the SDK's bytes signature so it can travel in the typed IR."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    return str(value)
+
+
+def _decode_signature(value: str | None) -> bytes | None:
+    if not value:
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return value.encode("utf-8")
 
 
 def _status_code(exc: Exception) -> int | None:

@@ -52,6 +52,9 @@ class ToolCall(BaseModel):
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     raw_arguments: str | None = None
+    # Provider-specific opaque token that must be echoed back with the call.
+    # Gemini 3 requires a ``thought_signature`` on every function-call part.
+    signature: str | None = None
 
 
 class ToolResultMessage(BaseModel):
