@@ -6,9 +6,9 @@ the real Google Chrome you already use — your profile, your tabs, your logins.
 It does not ship a hidden browser and it never runs Playwright's bundled
 Chromium.
 
-- **Two providers only**: FreeLLMAPI (OpenAI-compatible gateway) and Google
-  Gemini, behind one provider-independent interface with capability-aware
-  fallback.
+- **Two providers only**: FreeLLMAPI (an OpenAI-compatible gateway you can
+  point at any compatible endpoint) and Google Gemini, behind one
+  provider-independent interface with capability-aware fallback.
 - **Real execution**: pywinauto/UIA + pyautogui for the desktop, Playwright
   attached to real Chrome for the web.
 - **Typed tools**: the model can only call registered tools. There is no shell,
@@ -28,10 +28,109 @@ Chromium.
 | Python | 3.12 |
 | Package manager | [`uv`](https://docs.astral.sh/uv/) — no Conda, no global packages |
 | Browser | Google Chrome (stable) already installed |
-| Accounts | FreeLLMAPI router key and a Google AI Studio (Gemini) key |
+| Accounts | A FreeLLMAPI unified key (local router) and a Google AI Studio (Gemini) key — see [Models](#models) |
 
 The project creates a local `.venv`; `uv.lock` is committed for reproducible
 installs.
+
+---
+
+## Models
+
+The agent uses exactly two providers, both behind one provider-neutral
+interface:
+
+| Provider | Default model | Role |
+| --- | --- | --- |
+| **FreeLLMAPI** | `auto` | Primary. A local, OpenAI-compatible `/v1` endpoint that routes across many free upstream models. |
+| **Google Gemini** | `gemini-3.8-flash` | Second provider and the default vision model (the gateway is the backup); falls back to `gemini-3.5-flash-lite` after repeated quota errors. |
+
+Routing is capability-aware: a request carrying an image is only sent to a
+provider that advertises vision, tools are only offered to providers that
+support them, and a failing provider is put on a short cooldown while the other
+takes over. You can override the order with `ROUTING_POLICY` (see
+[Configuration](#configuration)).
+
+> Both keys are required at startup, even if you route everything to one
+> provider. `doctor` and `doctor --online` tell you which side is misconfigured.
+
+### Set up FreeLLMAPI
+
+FreeLLMAPI is a local router that stacks the free tiers of ~87 providers behind
+a single OpenAI-compatible endpoint on `http://localhost:3001/v1`. The agent
+talks to it exactly like the OpenAI API.
+
+1. **Install and start it.** Pick whichever fits your machine:
+   - **Windows desktop app** (Microsoft Store, signed and self-updating) — the
+     easiest option on Windows 11.
+   - **Docker** — the `docker-compose.yml` in the repo, or
+     `curl -fsSL https://freellmapi.co/install.sh | bash` from WSL/Git Bash.
+   - **Node 20+** — run it from source.
+2. **Open the dashboard** at <http://localhost:3001>. The first visit creates
+   the local dashboard account; no separate signup is needed.
+3. **Add provider keys** on the **Keys** page (Google, Groq, Cerebras,
+   OpenRouter, …), then reorder the **Fallback Chain** to your taste.
+4. **Copy the unified API key** from the Keys page header. It starts with
+   `freellmapi-` and is the only credential the agent needs — upstream keys
+   stay encrypted inside FreeLLMAPI.
+5. **Configure `.env`:**
+
+   ```dotenv
+   FREELLMAPI_BASE_URL=http://localhost:3001/v1
+   FREELLMAPI_API_KEY=freellmapi-your-unified-key
+   FREELLMAPI_MODEL=auto
+   FREELLMAPI_TIMEOUT_S=60
+   ```
+
+6. **Verify** both providers:
+
+   ```powershell
+   uv run computer-use-agent doctor --online
+   ```
+
+Keep the router running while you use the agent; it is a local service, not a
+cloud endpoint. `FREELLMAPI_MODEL=auto` lets the router choose and adds a
+per-task hint automatically (`auto:fast` for chat, `auto:smart` for planning and
+actions, `auto:reliable` for verification and summaries). If you pin a concrete
+model id instead, those suffixes are not applied.
+
+For installation options, the full API reference and troubleshooting, see the
+FreeLLMAPI repository: <https://github.com/tashfeenahmed/freellmapi>.
+
+### Use any other OpenAI-compatible endpoint
+
+The primary adapter speaks plain OpenAI Chat Completions, so the
+`FREELLMAPI_*` variables are really a **gateway slot** — the name is historical.
+Point them at any OpenAI-compatible server:
+
+| Endpoint | `FREELLMAPI_BASE_URL` | Notes |
+| --- | --- | --- |
+| OpenRouter | `https://openrouter.ai/api/v1` | set an `openrouter/...` model id |
+| LiteLLM proxy | `http://localhost:4000/v1` | any model id your proxy exposes |
+| LM Studio | `http://localhost:1234/v1` | local, `FREELLMAPI_API_KEY` can be any placeholder |
+| Ollama | `http://localhost:11434/v1` | `FREELLMAPI_MODEL=llama3.2` or a vision model |
+| vLLM / llama.cpp | `http://localhost:8000/v1` | your served model name |
+| Corporate gateway | `https://ai.internal/v1` | whatever your team provides |
+
+```dotenv
+FREELLMAPI_BASE_URL=http://localhost:1234/v1
+FREELLMAPI_API_KEY=lm-studio
+FREELLMAPI_MODEL=qwen3-vl-30b
+```
+
+What the endpoint must support:
+
+- `POST /v1/chat/completions` with `messages` and a Bearer token.
+- **Tool / function calling** is strongly recommended — without it the agent
+  can answer questions but cannot act.
+- **Vision** (image inputs) only if you want screenshots sent. The agent never
+  sends images to a model it does not know is vision-capable; if your model can
+  see, make sure the gateway reports it.
+
+Set `FREELLMAPI_MODEL` to the exact model id the endpoint expects. `auto` and
+the `auto:<profile>` suffixes are FreeLLMAPI-specific; a plain server will
+reject them. Streaming is used when available and falls back to non-streaming
+responses.
 
 ---
 
@@ -43,7 +142,7 @@ uv sync --all-groups
 
 # 2. Configure secrets
 copy .env.example .env
-notepad .env          # fill in FREELLMAPI_* and GEMINI_API_KEY
+notepad .env          # fill in FREELLMAPI_* and GEMINI_API_KEY (see Models above)
 
 # 3. Verify the machine, Chrome and the config
 uv run computer-use-agent doctor
@@ -143,6 +242,10 @@ Slash commands:
 | `/stop` | explains how to interrupt a running task |
 | `/help` | command list |
 | `/exit` | quit (Ctrl+D also works) |
+
+Session references (`/switch`, `/delete`) accept an id prefix or the list
+number printed by `/sessions`. A digit-only prefix of four or more characters is
+treated as an id, so `/switch 944635` works even though it looks like a number.
 
 ### One-shot tasks
 
