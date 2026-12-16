@@ -26,6 +26,7 @@ class ChromeMode(StrEnum):
 class SafetyMode(StrEnum):
     ALWAYS = "always"
     RISKY_ONLY = "risky_only"
+    DESTRUCTIVE_ONLY = "destructive_only"
     NEVER = "never"
 
 

@@ -2,11 +2,15 @@
 
 Policy:
   * SAFE tools always run (screenshots, reading windows, scrolling).
-  * CAUTION tools (clicks, typing, dragging) and DESTRUCTIVE tools (closing a
-    window, discarding unsaved work) require confirmation according to
-    SAFETY_MODE.
+  * In ``risky_only`` (default), CAUTION tools (clicks, typing, dragging) and
+    DESTRUCTIVE tools (closing a window, discarding unsaved work) need
+    confirmation.
+  * In ``destructive_only``, CAUTION tools run automatically and only
+    DESTRUCTIVE tools need confirmation.
+  * In ``always`` every tool needs confirmation; in ``never`` risky tools are
+    refused because there is no confirmation channel.
   * DRY_RUN=true blocks every non-read action regardless of mode.
-  * With no interactive confirmation channel, risky actions are denied rather
+  * With no interactive confirmation channel, gated actions are denied rather
     than executed silently.
 """
 
@@ -103,6 +107,9 @@ class SafetyGate:
                 f"DRY_RUN is enabled: '{tool_name}' ({risk.value}) was not executed. "
                 "Disable DRY_RUN in .env to allow real actions.",
             )
+
+        if self.mode is SafetyMode.DESTRUCTIVE_ONLY and risk is RiskLevel.CAUTION:
+            return SafetyDecision(True)
 
         if self.mode is SafetyMode.NEVER:
             return SafetyDecision(

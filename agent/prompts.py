@@ -65,6 +65,10 @@ def build_system_prompt(settings: Settings) -> str:
     safety = settings.safety_mode.value
     if settings.safety_mode is SafetyMode.RISKY_ONLY:
         safety += " (risky actions need user confirmation)"
+    elif settings.safety_mode is SafetyMode.DESTRUCTIVE_ONLY:
+        safety += (
+            " (clicks and typing run without confirmation; destructive actions need confirmation)"
+        )
     return _SYSTEM.format(
         max_batch=settings.agent_max_batch_actions,
         now=datetime.now().strftime("%A %d %B %Y, %H:%M"),

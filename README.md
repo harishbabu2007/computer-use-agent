@@ -295,6 +295,7 @@ Extension is installed in the configured profile.
 | Setting | Behaviour |
 | --- | --- |
 | `SAFETY_MODE=risky_only` *(default)* | Read-only tools run freely; caution and destructive tools ask for confirmation. |
+| `SAFETY_MODE=destructive_only` | Read-only and caution tools (clicks, typing, scrolling, key presses) run automatically; only destructive tools (closing windows/tabs) ask for confirmation. |
 | `SAFETY_MODE=always` | Every tool call asks for confirmation. |
 | `SAFETY_MODE=never` | Never prompt; risky tools are **refused** rather than auto-approved. |
 | `DRY_RUN=true` | Risky tools are refused; safe tools still run. Useful for demos. |
@@ -305,8 +306,8 @@ Extension is installed in the configured profile.
   cancellation flag from any application. Configure it with `EMERGENCY_HOTKEY`.
 - The agent runs with your normal user privileges. It does not request
   administrator elevation.
-- Closing windows or tabs is marked destructive and always needs confirmation
-  unless you explicitly change the safety mode.
+- Closing windows or tabs is marked destructive and needs confirmation in
+  `risky_only` and `destructive_only` modes (it is refused in `never`).
 - Model text is rendered as plain text, so page content cannot inject Rich
   markup or terminal escapes.
 - API keys and the extension token are redacted from console and JSONL logs.
@@ -520,9 +521,12 @@ A timeout puts a provider on a 20 s cooldown; while it cools the router prefers
 the other provider, and when no provider is eligible it retries the soonest one
 as a last resort.
 
-**A task keeps asking for confirmation** — that is the safety gate. Use
-`SAFETY_MODE=always` for maximum prompting, or `never` for unattended runs where
-risky actions should be refused outright.
+**A task keeps asking for confirmation on every click** — that is the safety
+gate under the default `SAFETY_MODE=risky_only`. Set
+`SAFETY_MODE=destructive_only` in `.env` and restart the CLI so clicks, typing
+and key presses run without prompting while closing windows/tabs still asks.
+Use `always` for maximum prompting, or `never` for unattended runs where risky
+actions should be refused outright.
 
 ---
 

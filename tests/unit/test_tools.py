@@ -43,6 +43,12 @@ class FakeDesktop:
             raise self.click_error
         return ActionOutcome(detail="clicked")
 
+    async def close_window(
+        self, *, title: str | None = None, handle: int | None = None
+    ) -> ActionOutcome:
+        self.calls.append(("close_window", {"title": title, "handle": handle}))
+        return ActionOutcome(detail="closed")
+
     async def list_windows(self, *, include_minimized: bool = True) -> list[WindowInfo]:
         self.calls.append(("list_windows", {"include_minimized": include_minimized}))
         return [WindowInfo(handle=1, title="Notepad", is_foreground=True)]
@@ -93,6 +99,20 @@ class FakeBrowser:
     async def open(self, url: str, *, new_tab: bool = False) -> BrowserPageInfo:
         self.calls.append("open")
         return BrowserPageInfo(url=url, title="Example", tab_index=0)
+
+    async def close_tab(self, *, index: int | None = None) -> list[BrowserTabInfo]:
+        self.calls.append(f"close_tab:{index}")
+        return []
+
+    async def click(
+        self,
+        *,
+        target: str,
+        target_kind: str = "text",
+        button: str = "left",
+    ) -> ActionOutcome:
+        self.calls.append(f"click:{target_kind}:{target}:{button}")
+        return ActionOutcome(detail="clicked")
 
     async def list_tabs(self) -> list[BrowserTabInfo]:
         self.calls.append("list_tabs")
@@ -385,6 +405,92 @@ async def test_dry_run_blocks_writes_but_allows_screenshots(tmp_path):
     click = await registry.execute(
         tool_call_id="c2", name="desktop_click", arguments={"x": 1, "y": 2}, ctx=context
     )
+    assert click.error.kind is ToolErrorKind.DENIED
+    assert "DRY_RUN" in click.error.message
+    assert not any(name == "click" for name, _ in desktop.calls)
+
+
+async def test_destructive_only_runs_clicks_and_typing_without_prompt(tmp_path):
+    settings = make_settings(tmp_path, safety_mode=SafetyMode.DESTRUCTIVE_ONLY)
+    desktop = FakeDesktop()
+    browser = FakeBrowser()
+    prompts: list[str] = []
+
+    async def confirm(prompt: str) -> bool:
+        prompts.append(prompt)
+        return True
+
+    registry = build_default_registry(settings)
+    context = ctx(settings, desktop=desktop, browser=browser, confirm=confirm)
+
+    desktop_click = await registry.execute(
+        tool_call_id="c1", name="desktop_click", arguments={"x": 1, "y": 2}, ctx=context
+    )
+    browser_click = await registry.execute(
+        tool_call_id="c2",
+        name="browser_click",
+        arguments={"target": "e12", "target_kind": "ref"},
+        ctx=context,
+    )
+
+    assert desktop_click.ok and browser_click.ok
+    assert prompts == []
+    assert any(name == "click" for name, _ in desktop.calls)
+    assert "click:ref:e12:left" in browser.calls
+
+
+async def test_destructive_only_still_requires_confirmation_for_closing(tmp_path):
+    settings = make_settings(tmp_path, safety_mode=SafetyMode.DESTRUCTIVE_ONLY)
+    desktop = FakeDesktop()
+    browser = FakeBrowser()
+    prompts: list[str] = []
+
+    async def decline_with_log(prompt: str) -> bool:
+        prompts.append(prompt)
+        return False
+
+    registry = build_default_registry(settings)
+    context = ctx(settings, desktop=desktop, browser=browser, confirm=decline_with_log)
+
+    close_window = await registry.execute(
+        tool_call_id="c1",
+        name="desktop_close_window",
+        arguments={"title": "Notepad"},
+        ctx=context,
+    )
+    close_tab = await registry.execute(
+        tool_call_id="c2",
+        name="browser_close_tab",
+        arguments={"index": 0},
+        ctx=context,
+    )
+
+    assert close_window.error.kind is ToolErrorKind.DENIED
+    assert close_tab.error.kind is ToolErrorKind.DENIED
+    assert len(prompts) == 2
+    assert not any(name == "close_window" for name, _ in desktop.calls)
+    assert not any(call.startswith("close_tab") for call in browser.calls)
+
+    # With no interactive channel at all, destructive tools are refused too.
+    no_channel = ctx(settings, desktop=desktop, browser=browser)
+    refused = await registry.execute(
+        tool_call_id="c3", name="desktop_close_window", arguments={"handle": 1}, ctx=no_channel
+    )
+    assert refused.error.kind is ToolErrorKind.DENIED
+    assert "confirmation" in refused.error.message.lower()
+    assert not any(name == "close_window" for name, _ in desktop.calls)
+
+
+async def test_destructive_only_respects_dry_run_for_clicks(tmp_path):
+    settings = make_settings(tmp_path, safety_mode=SafetyMode.DESTRUCTIVE_ONLY, dry_run=True)
+    desktop = FakeDesktop()
+    registry = build_default_registry(settings)
+    context = ctx(settings, desktop=desktop, confirm=approve())
+
+    click = await registry.execute(
+        tool_call_id="c1", name="desktop_click", arguments={"x": 1, "y": 2}, ctx=context
+    )
+
     assert click.error.kind is ToolErrorKind.DENIED
     assert "DRY_RUN" in click.error.message
     assert not any(name == "click" for name, _ in desktop.calls)
